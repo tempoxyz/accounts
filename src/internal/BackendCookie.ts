@@ -46,7 +46,7 @@ export const names = {
    * session, so `handler.authenticate` redirects with `prompt=login`, and runs no silent sign-in.
    */
   signedOut: '__Host-tempo-id.signed-out',
-  /** The session ID of a SIWE sign-in in progress, for 10 minutes. */
+  /** The session ID of the newest SIWE sign-in in progress, for 10 minutes. */
   siwe: '__Host-tempo-id.siwe',
   /**
    * The session ID of the newest check after a switch of Tempo ID session, then `!` if its page
@@ -130,6 +130,13 @@ export const grant = '__Secure-tempo-id-grant'
 export const pendingPrefix = '__Host-tempo-id.pending.'
 
 /**
+ * The prefix of the cookie of each SIWE sign-in in progress, which the session ID of the sign-in
+ * follows. Each holds the sign-in's start, for 10 minutes. `names.siwe` names only the newest, so a
+ * sign-out finds an earlier one, whose verification can still run, through its own cookie.
+ */
+export const siwePrefix = '__Host-tempo-id.siwe.'
+
+/**
  * The prefix of the cookies of one app. The {@link names} hold the default scope's names. A scope
  * replaces their `tempo-id` with its `prefix`. Each cookie keeps `__Host-` and `Path=/`, so a
  * sibling host cannot set one, and the prefix alone keeps the apps of one origin apart.
@@ -152,6 +159,7 @@ export type Name =
   | (typeof hints)[number]
   | (typeof names)[keyof typeof names]
   | `${typeof pendingPrefix}${string}`
+  | `${typeof siwePrefix}${string}`
 
 /**
  * Returns the value of the cookie `name` in `request`'s `Cookie` header, or `undefined` without one.
@@ -234,7 +242,7 @@ export function list(
 export declare namespace list {
   type Options = {
     /** The prefix of the cookies' names, as the default scope names it. */
-    prefix: typeof pendingPrefix
+    prefix: typeof pendingPrefix | typeof siwePrefix
     /** The scope of the app's cookies. Defaults to {@link defaultScope}. */
     scope?: Scope | undefined
   }

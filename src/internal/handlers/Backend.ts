@@ -125,6 +125,12 @@ const pendingLimit = 3
 const pendingBytes = 3072
 
 /**
+ * How many SIWE sign-ins in progress the browser holds, newest first. A user can start a sign-in
+ * again, or in another tab, while the verification of an earlier one runs.
+ */
+const challengeLimit = 5
+
+/**
  * The largest body of `POST /backchannel-logout` that the route reads, in bytes. A logout token is a
  * JWT of about 1 KiB. Any server can post to the route, so the route stops at the chunk that crosses it.
  */
@@ -164,7 +170,7 @@ const relayScript = `(() => {
  * | `POST /callback` | Completes the dialog's sign-in from `{ url }`, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and returns `{ session: { account, method, user } }`. Answers 413 to a body above 64 KiB, and 503 `temporarily_unavailable`, keeping the pending cookies, when a store or Durable Object call fails before the sign-in is spent |
  * | `POST /logout` | Ends the session and each sign-in in progress, also a SIWE sign-in, deletes their cookies, and sets `__Host-tempo-id.signed-out`, so `authenticate` signs nobody in again without a new sign-in |
  * | `GET /session` | Returns `{ session: { account, method, user } }`, `{ session: { account, method: 'siwe' } }` for a SIWE session, or `{ session: null }`. Deletes a cookie whose session ended, except while a sign-in is in progress, which replaces the cookie. If the session store fails, answers 503 `temporarily_unavailable` and keeps the cookie |
- * | `POST /siwe/challenge` | With `siwe`, starts a SIWE sign-in from an optional `{ address }`, sets `__Host-tempo-id.siwe` for 10 minutes, and returns `{ message }`. Answers 503 `temporarily_unavailable`, and sets no cookie, when the store fails |
+ * | `POST /siwe/challenge` | With `siwe`, starts a SIWE sign-in from an optional `{ address }`, sets `__Host-tempo-id.siwe` and `__Host-tempo-id.siwe.<id>` for 10 minutes, and returns `{ message }`. Answers 503 `temporarily_unavailable`, and sets no cookie, when the store fails |
  * | `POST /siwe`, `POST /siwe/verify` | With `siwe`, verifies `{ address, message, signature }`, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and returns `{ session: { account, method } }` |
  *
  * Any other method on these paths receives 405. `POST /login`, `POST /callback`, `POST /logout`,
@@ -1175,7 +1181,9 @@ export function create(options: create.Options): create.ReturnType {
 
   /**
    * Starts a SIWE sign-in under a new session ID, sets the ID as the pending cookie, and returns
-   * the message. In the token mode, returns `{ id, message }` without a cookie. A body may name the
+   * the message. The sign-in also receives a cookie of its own, so a sign-out ends it after a newer
+   * one replaced the pending cookie. Above {@link challengeLimit} sign-ins, the oldest ends. In the
+   * token mode, returns `{ id, message }` without a cookie. A body may name the
    * account that signs as `address`, and the chain that the message names as `chainId`. A chain that
    * is outside the plugin's `chains` receives 400. A request from another origin than the plugin's
    * `origin` receives 403.
@@ -1252,6 +1260,33 @@ export function create(options: create.Options): create.ReturnType {
         value: id,
       }),
     )
+    headers.append(
+      'set-cookie',
+      BackendCookie.serialize({
+        maxAge: pendingMaxAge,
+        name: `${BackendCookie.siwePrefix}${id}`,
+        scope,
+        value: now().toString(36),
+      }),
+    )
+    // The browser forgets the oldest sign-in, so no later sign-out could end it.
+    await Promise.all(
+      challenges(request, { scope })
+        .slice(challengeLimit - 1)
+        .map(async (oldest) => {
+          headers.append(
+            'set-cookie',
+            BackendCookie.serialize({
+              name: `${BackendCookie.siwePrefix}${oldest}`,
+              scope,
+            }),
+          )
+          // The new challenge exists, so a failed end leaves the oldest sign-in to expire.
+          try {
+            await backend.end({ id: oldest })
+          } catch {}
+        }),
+    )
     return Response.json({ message }, { headers })
   }
 
@@ -1318,14 +1353,18 @@ export function create(options: create.Options): create.ReturnType {
       )
 
     const headers = new Headers({ 'cache-control': 'no-store' })
-    if (!token)
-      headers.set(
-        'set-cookie',
-        BackendCookie.serialize({ name: BackendCookie.names.siwe, scope }),
-      )
     const id = token
       ? (body?.id as string)
       : BackendCookie.get(request, { name: BackendCookie.names.siwe, scope })
+    if (!token) {
+      headers.append(
+        'set-cookie',
+        BackendCookie.serialize({ name: BackendCookie.names.siwe, scope }),
+      )
+      const name = `${BackendCookie.siwePrefix}${id}` as const
+      if (BackendCookie.get(request, { name, scope }) !== undefined)
+        headers.append('set-cookie', BackendCookie.serialize({ name, scope }))
+    }
     const session = await (async () => {
       if (!id) return undefined
       try {
@@ -1422,8 +1461,18 @@ export function create(options: create.Options): create.ReturnType {
     if (entries.length > 0)
       for (const cookie of pendingCookies(request, { entries: [], scope }))
         headers.append('set-cookie', cookie)
-    // A SIWE sign-in in progress ends too. The end of its ID deletes the sign-in, so a verification
-    // during or after the sign-out stores no session, also on another process that shares the store.
+    // Each SIWE sign-in in progress ends too, also one whose verification runs while a newer challenge
+    // holds the pending cookie. The end of its ID deletes the sign-in, so a verification during or
+    // after the sign-out stores no session, also on another process that shares the store.
+    const earlier = challenges(request, { scope })
+    for (const item of earlier)
+      headers.append(
+        'set-cookie',
+        BackendCookie.serialize({
+          name: `${BackendCookie.siwePrefix}${item}`,
+          scope,
+        }),
+      )
     const challenge = BackendCookie.get(request, {
       name: BackendCookie.names.siwe,
       scope,
@@ -1437,7 +1486,7 @@ export function create(options: create.Options): create.ReturnType {
     // in the store until it expires, and the 503 reports it, also for the session of a sign-in that
     // a callback the sign-out overtook stored.
     // A concurrent callback can leave the legacy pending cookie with the session's own ID.
-    const ids = new Set(entries.map((entry) => entry.id))
+    const ids = new Set([...entries.map((entry) => entry.id), ...earlier])
     if (id) ids.add(id)
     if (challenge) ids.add(challenge)
     // A custom adapter's synchronous throw fails the end as a rejection does, so the cookies go.
@@ -1921,6 +1970,33 @@ function pendings(
         (a.startedAt ?? Number.MAX_SAFE_INTEGER),
     )
     .slice(0, pendingLimit)
+}
+
+/**
+ * Returns the session IDs of the SIWE sign-ins in progress that the request's own cookies of each
+ * hold, newest first, at most {@link challengeLimit}. An earlier release sets no such cookie.
+ */
+function challenges(
+  request: Request,
+  options: { scope: BackendCookie.Scope },
+): readonly string[] {
+  return (
+    BackendCookie.list(request, {
+      prefix: BackendCookie.siwePrefix,
+      scope: options.scope,
+    })
+      .map(([name, value]) => ({
+        id: name.slice(BackendCookie.siwePrefix.length),
+        startedAt: parseInt(value, 36),
+      }))
+      .filter((item) => sessionId.test(item.id) && item.startedAt > 0)
+      // A browser sends cookies of one path oldest first (RFC 6265 §5.4), so the reverse order keeps
+      // the newest first among sign-ins that started in the same second.
+      .reverse()
+      .sort((a, b) => b.startedAt - a.startedAt)
+      .slice(0, challengeLimit)
+      .map((item) => item.id)
+  )
 }
 
 /** Returns the sign-ins that the list cookie of an earlier release holds. */
