@@ -1357,6 +1357,8 @@ export function mpp(options: mpp.Options = {}) {
           signal?: AbortSignal | undefined
         } = {},
       ) {
+        const realms =
+          overrides.trustedTempoProofRealms ?? options.trustedTempoProofRealms
         const settings = {
           autoSwap: overrides.autoSwap ?? options.autoSwap,
           clientId: overrides.clientId ?? options.clientId,
@@ -1370,9 +1372,8 @@ export function mpp(options: mpp.Options = {}) {
           orderChallenges: overrides.orderChallenges ?? options.orderChallenges,
           payments: registrations.payments,
           resolveAccount: overrides.resolveAccount ?? options.resolveAccount,
-          trustedTempoProofRealms:
-            overrides.trustedTempoProofRealms ??
-            options.trustedTempoProofRealms,
+          // The cached payer outlives the call, so a later change of the app's object changes no payer.
+          trustedTempoProofRealms: realms && { ...realms },
         }
         // A named Tempo Account without a session, such as a backend session's, holds no access
         // key, so only the dialog's approval of a subscription pays for it.
@@ -1804,8 +1805,8 @@ export function mpp(options: mpp.Options = {}) {
         return {
           ...payer,
           fetch: (input, init) => payer.fetch(input, init).catch(record),
-          mcp: (client, options) => {
-            const inner = payer.mcp(client, options)
+          mcp: (client, options_mcp) => {
+            const inner = payer.mcp(client, options_mcp)
             return {
               callTool: (params, resultSchema, options) =>
                 inner.callTool(params, resultSchema, options).catch(record),
@@ -4867,14 +4868,19 @@ function answerOfError(cause: unknown): Answer {
   }
 }
 
-/** Returns the answer of an MCP tool that resolved, whose offers are in the result's `_meta`. */
+/**
+ * Returns the answer of an MCP tool that resolved, whose offers are in the result's `_meta`. mppx
+ * returns a result without a valid offer as it is, so its answer holds none.
+ */
 function answerOfResult(cause: {
   _meta?: Record<string, unknown> | undefined
 }): Answer {
-  const required = cause._meta?.[PaymentMcp.paymentRequiredMetaKey] as
-    | { challenges?: readonly Challenge.Challenge[] | undefined }
-    | undefined
-  return { cause, offers: required?.challenges }
+  const required = {
+    code: PaymentMcp.paymentRequiredCode,
+    data: cause._meta?.[PaymentMcp.paymentRequiredMetaKey],
+    message: '',
+  }
+  return { cause, offers: answerOfError(required).offers }
 }
 
 /** The receipt read of a charge's transaction, which settles once. */

@@ -748,6 +748,79 @@ describe('mpp', () => {
     `)
   })
 
+  test('keeps the `trustedTempoProofRealms` that each call names, after a change of the object of an earlier call', async () => {
+    const challenge = Challenge.fromMethod(Methods.charge, {
+      id: 'proof',
+      realm: 'MPP Payment',
+      request: {
+        amount: '0',
+        chainId: 42431,
+        currency: '0x20c0000000000000000000000000000000000000',
+        decimals: 6,
+        recipient: '0x00000000000000000000000000000000000000aa',
+      },
+    })
+    const fetch = ((input: RequestInfo | URL, init?: RequestInit) =>
+      Promise.resolve(
+        new Request(input, init).headers.has('authorization')
+          ? new Response('proven')
+          : new Response(null, {
+              headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+              status: 402,
+            }),
+      )) as typeof globalThis.fetch
+    const fixed = session({ expiry: 3600 })
+    const accounts = instance({ fetch })
+    const send = (trustedTempoProofRealms: Record<string, string>) =>
+      accounts
+        .mpp({ session: fixed, trustedTempoProofRealms })
+        .fetch('https://api.test/proof')
+        .then(
+          (response) => response.text(),
+          () => 'refused',
+        )
+    const realms: Record<string, string> = {}
+
+    const before = await send(realms)
+    realms['https://api.test'] = 'MPP Payment'
+
+    expect([before, await send({}), await send(realms)]).toMatchInlineSnapshot(`
+      [
+        "refused",
+        "refused",
+        "proven",
+      ]
+    `)
+  })
+
+  test('returns the result of an MCP tool that holds no valid offer, and reads no access key, after a proof', async () => {
+    const { methods, transport } = keychain({ revoked: true })
+    const tool = proofTool({ answer: 'error' })
+    const client = {
+      callTool: async (params: Parameters<typeof tool.client.callTool>[0]) => ({
+        ...(await tool.client.callTool(params)),
+        _meta: { 'org.paymentauth/payment-required': { challenges: [] } },
+      }),
+    }
+
+    const { content } = await instance({ transport })
+      .mpp({ session: session({ expiry: 3600 }) })
+      .mcp(client, { trustedTempoProofRealms: ['mcp.test'] })
+      .callTool({ arguments: {}, name: 'whoami' })
+
+    expect({ content, methods }).toMatchInlineSnapshot(`
+      {
+        "content": [
+          {
+            "text": "proven",
+            "type": "text",
+          },
+        ],
+        "methods": [],
+      }
+    `)
+  })
+
   test("opens a session for a realm of the payer's `trustedTempoProofRealms`, and none for another realm", async () => {
     const challenge = Challenge.fromMethod(Methods.session, {
       id: 'realm',
