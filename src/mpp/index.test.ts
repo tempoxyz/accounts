@@ -5255,6 +5255,14 @@ describe('mpp', () => {
           limits: [limit(ousd)],
           offers: [{ currency: pathUsd }, { amount: '0.02', currency: ousd }],
         }),
+        // The offer that the access key covers expired.
+        expired: await offered(kind, {
+          limits: [limit(ousd)],
+          offers: [
+            { currency: pathUsd },
+            { currency: ousd, expires: '2020-01-01T00:00:00Z' },
+          ],
+        }),
         // The first offer is above the whole limit of its token.
         exceeded: await offered(kind, {
           limits: [limit(ousd), limit(pathUsd)],
@@ -5291,6 +5299,7 @@ describe('mpp', () => {
           "both": "pathUSD",
           "costlier": "pathUSD",
           "exceeded": "OUSD",
+          "expired": "pathUSD",
           "machine": "pathUSD",
           "none": "pathUSD",
           "raised": "pathUSD",
@@ -5318,6 +5327,26 @@ describe('mpp', () => {
     })
 
     expect(token).toMatchInlineSnapshot(`"pathUSD"`)
+  })
+
+  test('reads the limits once for each session manager, and keeps its currency once the limit is spent', async () => {
+    const ousd = '0x20c0000000000000000000006a37da5c996874be'
+    const pathUsd = '0x20c0000000000000000000000000000000000000'
+    const held = { limits: [{ limit: 1_000_000n, token: ousd }] } as const
+    const offers = [{ currency: pathUsd }, { currency: ousd }] as const
+
+    const outcomes = [
+      // The chain's raised limit covers the first offer, then the deposit of the channel spends it.
+      await offered('session', { ...held, offers, raised: true, requests: 2 }),
+      await offered('session', { ...held, offers, requests: 2 }),
+    ]
+
+    expect(outcomes).toMatchInlineSnapshot(`
+      [
+        "pathUSD, pathUSD",
+        "OUSD, OUSD",
+      ]
+    `)
   })
 
   test("keeps the endpoint's order for a manager whose own autoSwap can swap into the first offer", async () => {
@@ -11455,12 +11484,18 @@ async function offered(
     offers: readonly {
       amount?: string | undefined
       currency: Address.Address
+      expires?: string | undefined
       machineTokenEnabled?: boolean | undefined
     }[]
     /** The app's order of the offers. Absent, the payer orders them. */
     orderChallenges?: mpp.OrderChallenges | undefined
     /** Whether the chain holds the access key with a limit of 5 for each token. */
     raised?: boolean | undefined
+    /**
+     * How many requests one session manager sends. Each one's selection joins the outcome, and the
+     * limit of a raised access key is spent after the first one. Defaults to 1.
+     */
+    requests?: number | undefined
     /** The session that another process saves while the request waits for its challenge. */
     replacement?: Session.Any | undefined
     /** The instance's stored session, which pays in place of a fixed one. */
@@ -11469,7 +11504,7 @@ async function offered(
 ) {
   const { offers, orderChallenges, raised = false, replacement } = options
   const challenges = offers.map(
-    ({ amount = '0.01', currency, machineTokenEnabled }) => {
+    ({ amount = '0.01', currency, expires, machineTokenEnabled }) => {
       const request = {
         amount,
         chainId: 42431,
@@ -11479,6 +11514,7 @@ async function offered(
       } as const
       if (kind === 'session')
         return Challenge.fromMethod(Methods.session, {
+          ...(expires ? { expires } : {}),
           id: currency,
           realm: 'mpp.test',
           request: {
@@ -11489,6 +11525,7 @@ async function offered(
           },
         })
       return Challenge.fromMethod(Methods.charge, {
+        ...(expires ? { expires } : {}),
         id: currency,
         realm: 'mpp.test',
         request: {
@@ -11540,12 +11577,14 @@ async function offered(
         return encodeFunctionResult({
           abi: Abis.accountKeychain,
           functionName: 'getRemainingLimitWithPeriod',
-          result: [raised ? 5_000_000n : 0n, 0n],
+          result: [raised && !spent ? 5_000_000n : 0n, 0n],
         })
       },
     },
     { retryCount: 0 },
   )
+  // Whether the limit of a raised access key is spent.
+  let spent = false
   // Processes share the store, without messages between them.
   const store = Store.from({ ...Store.memory(), local: false })
   if (options.stored)
@@ -11577,35 +11616,46 @@ async function offered(
       : { session: session({ expiry: 86_400, limits: options.limits }) }),
   })
 
-  const error = await (() => {
-    if (kind === 'mcp')
-      return payer
-        .mcp({
-          callTool: () =>
-            Promise.reject(
-              Object.assign(new Error('Payment Required'), {
-                code: -32042,
-                data: { challenges },
-              }),
-            ),
-        })
-        .callTool({ arguments: {}, name: 'fortune' })
-    if (kind === 'session')
-      return payer
-        .session(options.autoSwap ? { autoSwap: true } : undefined)
-        .fetch(
+  const manager =
+    kind === 'session'
+      ? payer.session(options.autoSwap ? { autoSwap: true } : undefined)
+      : undefined
+  const send = async () => {
+    fills.length = 0
+    const error = await (() => {
+      if (kind === 'mcp')
+        return payer
+          .mcp({
+            callTool: () =>
+              Promise.reject(
+                Object.assign(new Error('Payment Required'), {
+                  code: -32042,
+                  data: { challenges },
+                }),
+              ),
+          })
+          .callTool({ arguments: {}, name: 'fortune' })
+      if (manager)
+        return manager.fetch(
           'https://mpp.test/paid',
           (orderChallenges ? { orderChallenges } : {}) as RequestInit,
         )
-    return payer.fetch('https://mpp.test/paid')
-  })().catch((error: unknown) => error)
+      return payer.fetch('https://mpp.test/paid')
+    })().catch((error: unknown) => error)
+    spent = true
 
-  const [fill = error instanceof LimitError ? error.token.toLowerCase() : ''] =
-    fills
-  if (fill.includes('20c0000000000000000000006a37da5c996874be')) return 'OUSD'
-  if (fill.includes('20c0000000000000000000000000000000000000'))
-    return 'pathUSD'
-  return undefined
+    const [
+      fill = error instanceof LimitError ? error.token.toLowerCase() : '',
+    ] = fills
+    if (fill.includes('20c0000000000000000000006a37da5c996874be')) return 'OUSD'
+    if (fill.includes('20c0000000000000000000000000000000000000'))
+      return 'pathUSD'
+    return undefined
+  }
+
+  const outcomes = [await send()]
+  while (outcomes.length < (options.requests ?? 1)) outcomes.push(await send())
+  return outcomes.length === 1 ? outcomes[0] : outcomes.join(', ')
 }
 
 /**

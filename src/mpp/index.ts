@@ -3417,9 +3417,10 @@ function create(options: {
   let { fees, limits } = options
   // The offers outside the signed limits that the chain's limits cover, as `payable` read them.
   const confirmed = new WeakSet<Challenge.Challenge>()
-  // The currencies of the first offers that the chain's limits refused, so a session manager, whose
-  // access key never changes, reads the chain once, and keeps the currency of its channel.
-  const outside = new Set<string>()
+  // Whether the chain's limits cover the currency of each first offer that a session manager read. Its
+  // access key never changes, so it reads the chain once, and keeps the currency of its channel, also
+  // once the channel's deposit spends the limit.
+  const decided = new Map<string, boolean>()
   // Whether the payer sent a credential, after which no replacement access key signs.
   let credited = false
   // The request's signal of each account that `signer` returns, which mppx passes to
@@ -3446,7 +3447,7 @@ function create(options: {
 
   /**
    * Returns whether the access key's signed limits cover the amount of an offer. Returns `undefined`
-   * where they decide nothing: without signed limits, for an amount of 0, and for a malformed offer.
+   * where they decide nothing: without signed limits, for no amount above 0, and for a malformed offer.
    */
   function covers(challenge: Challenge.Challenge) {
     if (!keyed || !limits) return undefined
@@ -3455,7 +3456,7 @@ function create(options: {
       const token = TempoAddress.resolve(
         String(challenge.request.currency) as TempoAddress.Address,
       )
-      if (amount === 0n) return undefined
+      if (amount <= 0n) return undefined
       // A limit that pays only network fees sends nothing.
       if (fees.some((entry) => Address.isEqual(entry.token, token)))
         return false
@@ -3468,7 +3469,7 @@ function create(options: {
 
   /**
    * Returns the first offer of `candidates` that the access key's signed limits cover, once they refuse
-   * the first one: an offer of the same intent, at no higher amount. Returns `undefined` without one.
+   * the first one: a live offer of the same intent, at no higher amount. Returns `undefined` without one.
    * A swap spends a token that the payer does not know, so the limits decide no offer that can swap. The
    * Tempo Account signs a subscription, so they decide none either.
    */
@@ -3482,6 +3483,7 @@ function create(options: {
       ({ challenge }) =>
         challenge.intent === first.intent &&
         !swaps(challenge, options) &&
+        !(challenge.expires && Date.parse(challenge.expires) <= Date.now()) &&
         covers(challenge) === true &&
         BigInt(String(challenge.request.amount)) <=
           BigInt(String(first.request.amount)),
@@ -3512,15 +3514,20 @@ function create(options: {
     if (!next || !first) return candidates
 
     const currency = String(first.request.currency).toLowerCase()
-    if (!options.pinned || !outside.has(currency))
-      try {
-        await confirm(first)
-        confirmed.add(first)
-        return candidates
-      } catch (error) {
-        if (!(error instanceof LimitError)) throw error
-        outside.add(currency)
-      }
+    const covered =
+      (options.pinned ? decided.get(currency) : undefined) ??
+      (await confirm(first).then(
+        () => true,
+        (error: unknown) => {
+          if (!(error instanceof LimitError)) throw error
+          return false
+        },
+      ))
+    decided.set(currency, covered)
+    if (covered) {
+      confirmed.add(first)
+      return candidates
+    }
     return [next, ...candidates.filter((candidate) => candidate !== next)]
   }
 
