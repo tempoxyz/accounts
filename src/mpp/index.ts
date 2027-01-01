@@ -1393,6 +1393,15 @@ export function mpp(options: mpp.Options = {}) {
 
         const current = overrides.session ?? context.session.get()
         if (!current) throw PaymentSession.signedOut(context)
+        // A session manager's stream requests vouchers long after the request that read the store. A
+        // browser without `BroadcastChannel` tells the instance of no sign-out of another tab since, so
+        // each signature of the manager reads the store first. A failed read keeps the session.
+        const reread =
+          signing.check && !overrides.session && Api.unheard()
+            ? async () => {
+                await context.session.reload().catch(() => undefined)
+              }
+            : undefined
         // A guest session's key pair signs each charge as the root account, with no access key and
         // no identity, since Tempo ID issued it no tokens.
         const guest = overrides.session ? undefined : context.session.get()
@@ -1415,6 +1424,7 @@ export function mpp(options: mpp.Options = {}) {
                 (() => {
                   if (ended()) throw new Accounts.SignedOutError()
                 }),
+              reread,
             },
           )
           return create({
@@ -1635,6 +1645,7 @@ export function mpp(options: mpp.Options = {}) {
                 if (AccessKey.expired(accessKey))
                   throw expired(context.session.get())
               }),
+            reread,
           })
         }
         const account = signingAccount(accessKey)
@@ -1997,7 +2008,8 @@ export function mpp(options: mpp.Options = {}) {
        * and top-ups throw `Accounts.SignedOutError` before any request. Each one reads the store
        * first outside a browser, so a sign-out of another instance on the store also ends the manager. On a
        * `local` store with `connect`, such as `Store.durableObject`, each sign-out arrives as a message, so
-       * it reads nothing. A failed read
+       * it reads nothing. In a browser without `BroadcastChannel`, each signature reads the store too,
+       * since a stream requests vouchers long after its request. A failed read
        * keeps the instance's session. Its access key also refuses each signature after this
        * instance's sign-out, so a payment that a request started before it, such as a voucher that a
        * stream requests, signs nothing. A new access key of the same user, such as a limit's
@@ -2670,7 +2682,8 @@ export declare namespace mpp {
      * instance's session throws `Accounts.SignedOutError` before any request. The manager stays
      * ended after a later sign-in, also of the same user. Outside a browser, each one reads the
      * store first, so a sign-out of another instance on the store, such as another process of a
-     * server, also ends the manager. A browser's tabs receive each sign-out as a message. If the
+     * server, also ends the manager. A browser's tabs receive each sign-out as a message. In a
+     * browser without `BroadcastChannel`, each signature of the manager reads the store first. If the
      * other instance signs the same user in again before the next request, the store holds a new
      * access key of the same user, which counts as a renewal. A payment that a request started
      * before then, such as a challenge that arrives later or a voucher that a stream requests,
@@ -3092,11 +3105,15 @@ function counted(
  * Returns `account`, which runs `options.check` before each signature and after it, so a check that
  * throws keeps the access key, or a guest session's key pair, from signing, and a sign-out during an
  * async signature, such as a guest key pair's read or a WebCrypto signature, releases no signature.
+ * With `options.reread`, each signature first waits for that read of the store.
  */
 function checked<
   account extends Account.AccessKeyAccount | Account.RootAccount,
->(account: account, options: { check: () => void }): account {
-  const { check } = options
+>(
+  account: account,
+  options: { check: () => void; reread?: (() => Promise<void>) | undefined },
+): account {
+  const { check, reread } = options
   // A root account signs a hash as an access key account does.
   const { sign } = account as Account.AccessKeyAccount
   return {
@@ -3105,6 +3122,7 @@ function checked<
     ...(sign
       ? {
           async sign(...args: Parameters<typeof sign>) {
+            if (reread) await reread()
             check()
             const signature = await sign(...args)
             check()
@@ -3115,6 +3133,7 @@ function checked<
     async signMessage(
       ...args: Parameters<Account.AccessKeyAccount['signMessage']>
     ) {
+      if (reread) await reread()
       check()
       const signature = await account.signMessage(...args)
       check()
@@ -3123,6 +3142,7 @@ function checked<
     async signTransaction(
       ...args: Parameters<Account.AccessKeyAccount['signTransaction']>
     ) {
+      if (reread) await reread()
       check()
       const signed = await account.signTransaction(...args)
       check()
@@ -3131,6 +3151,7 @@ function checked<
     async signTypedData(
       ...args: Parameters<Account.AccessKeyAccount['signTypedData']>
     ) {
+      if (reread) await reread()
       check()
       const signature = await account.signTypedData(...args)
       check()

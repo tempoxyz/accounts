@@ -2785,6 +2785,116 @@ describe('mpp', () => {
     10_000,
   )
 
+  test.each(['page', 'worker'] as const)(
+    "signs no voucher that an open SSE stream of a session manager requests after another tab's sign-out, in a %s",
+    async (kind) => {
+      // Each instance stands for a tab, or a worker, on the origin's store, which has no `connect`, as
+      // IndexedDB. The page runs in a browser without `BroadcastChannel`, so no message tells it of the
+      // sign-out.
+      const output = await Esbuild.build({
+        bundle: true,
+        format: 'esm',
+        logLevel: 'silent',
+        platform: 'node',
+        stdin: {
+          contents: [
+            "import { Challenge, Credential } from 'mppx'",
+            "import { Methods, Session as Tip1034 } from 'mppx/tempo'",
+            "import { Address, Secp256k1 } from 'ox'",
+            "import { http } from 'viem'",
+            "import * as Accounts from '../Accounts.ts'",
+            "import { viem } from '../plugins/viem.ts'",
+            "import * as Store from '../Store.ts'",
+            "import { mpp } from './index.ts'",
+            `const kind = ${JSON.stringify(kind)}`,
+            `const held = ${JSON.stringify(session({ expiry: 3600 }))}`,
+            "if (kind === 'page') {",
+            '  delete globalThis.BroadcastChannel',
+            "  globalThis.document = { cookie: '' }",
+            '} else globalThis.WorkerGlobalScope = class {}',
+            "globalThis.location = new URL('https://app.example.com/')",
+            'const { Channel, Protocol } = Tip1034.Precompile',
+            'const chainId = 42431',
+            'const escrow = Protocol.tip20ChannelEscrow',
+            "const descriptor = { authorizedSigner: Address.fromPublicKey(Secp256k1.getPublicKey({ privateKey: held.accessKey.privateKey })), expiringNonceHash: '0x' + '11'.repeat(32), operator: '0x0000000000000000000000000000000000000000', payee: '0x00000000000000000000000000000000000000aa', payer: held.accessKey.account, salt: '0x' + '22'.repeat(32), token: '0x20c0000000000000000000000000000000000000' }",
+            'const channelId = Channel.computeId({ ...descriptor, chainId, escrow })',
+            'const channelStore = Tip1034.Client.createChannelStore()',
+            "await channelStore.set({ chainId, channelId, cumulativeAmount: 0n, deposit: 10_000_000n, descriptor, escrow, opened: true, origin: 'https://mpp.test' })",
+            "const challenge = Challenge.fromMethod(Methods.session, { id: 'stream', realm: 'mpp.test', request: { amount: '1', chainId, currency: descriptor.token, decimals: 6, recipient: descriptor.payee, sessionProtocol: 'v2', unitType: 'chunk' } })",
+            '// The endpoint records the action of each credential, and streams what the program writes.',
+            'const actions = []',
+            'const body = Promise.withResolvers()',
+            'const fetch = async (input, init) => {',
+            '  const request = new Request(input, init)',
+            "  if (!request.headers.has('authorization'))",
+            "    return new Response(null, { headers: { 'WWW-Authenticate': Challenge.serialize(challenge) }, status: 402 })",
+            '  actions.push(Credential.fromRequest(request).payload.action)',
+            "  if (request.method === 'POST') return new Response(null)",
+            "  return new Response(new ReadableStream({ start: (controller) => body.resolve(controller) }), { headers: { 'Content-Type': 'text/event-stream' } })",
+            '}',
+            'const memory = Store.memory()',
+            'const store = Store.from({',
+            '  getItem: (key) => memory.getItem(key),',
+            '  removeItem: (key) => memory.removeItem(key),',
+            '  setItem: (key, value) => memory.setItem(key, value),',
+            '})',
+            'await store.setItem(\'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]\', { state: { session: held }, version: 0 })',
+            'const create = async () => {',
+            '  const accounts = Accounts.create({',
+            '    chain: chainId,',
+            "    clientId: 'https://app.example.com',",
+            '    fetch: async () => new Response(null, { status: 200 }),',
+            "    plugins: [viem({ transport: http('http://127.0.0.1:9') }), mpp({ fetch })],",
+            '    store,',
+            "    url: 'http://127.0.0.1:9',",
+            '  })',
+            '  await accounts.session.get()',
+            '  return accounts',
+            '}',
+            'const first = await create()',
+            'const second = await create()',
+            "const stream = await second.mpp.session({ channelStore }).sse('https://mpp.test/stream')",
+            'const read = stream[Symbol.asyncIterator]().next().then(() => null, (error) => error.name)',
+            'const heard = new Promise((resolve) => {',
+            "  if (kind === 'page') return resolve()",
+            '  second.session.status.subscribe(() => {',
+            "    if (second.session.status.get().status === 'signedOut') resolve()",
+            '  })',
+            '})',
+            'await first.signOut()',
+            'await heard',
+            '// The endpoint requests a larger voucher, then ends the stream.',
+            'const controller = await body.promise',
+            "controller.enqueue(new TextEncoder().encode(Protocol.formatNeedVoucherEvent({ acceptedCumulative: '1000000', channelId, deposit: '10000000', requiredCumulative: '2000000' })))",
+            'controller.close()',
+            'const error = await read',
+            'process.stdout.write(JSON.stringify({ actions, error, status: second.session.status.get().status }))',
+            'process.exit(0)',
+          ].join('\n'),
+          loader: 'ts',
+          resolveDir: import.meta.dirname,
+        },
+        write: false,
+      })
+      const result = ChildProcess.spawnSync(
+        process.execPath,
+        ['--input-type=module'],
+        { encoding: 'utf8', input: output.outputFiles[0]!.text },
+      )
+      if (result.status !== 0) throw new Error(result.stderr)
+
+      expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+        {
+          "actions": [
+            "voucher",
+          ],
+          "error": "Accounts.SignedOutError",
+          "status": "signedOut",
+        }
+      `)
+    },
+  )
+
   test('signs neither the final voucher of `close` nor a credential for the challenge that a request receives during `close` while the request is in progress, and signs the final voucher once no request is in progress, after a sign-out', async () => {
     const held = session({ expiry: 3600 })
     const { challenge, channelStore, next } = await channel(held.accessKey!)

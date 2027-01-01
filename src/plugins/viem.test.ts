@@ -6,6 +6,7 @@
  * shared store, the machine of a retry's screen, and the machine of the hold of a registration.
  * @module
  */
+import * as ChildProcess from 'node:child_process'
 import * as Fs from 'node:fs/promises'
 import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -80,6 +81,169 @@ describe('viem', () => {
 
     expect(keys).toMatchInlineSnapshot(`[]`)
   })
+
+  test.each(['sign-in', 'sign-out'] as const)(
+    "signs nothing in a page without `BroadcastChannel` after another tab's %s",
+    async (change) => {
+      // Each instance stands for a tab on the origin's store, which has no `connect`, as IndexedDB. A
+      // browser without `BroadcastChannel` tells a tab of no change of another one.
+      const output = await Esbuild.build({
+        bundle: true,
+        format: 'esm',
+        logLevel: 'silent',
+        platform: 'node',
+        stdin: {
+          contents: [
+            "import { Address, Secp256k1 } from 'ox'",
+            "import { KeyAuthorization } from 'ox/tempo'",
+            "import { custom } from 'viem'",
+            "import * as Accounts from '../Accounts.ts'",
+            "import * as Session from '../Session.ts'",
+            "import * as Store from '../Store.ts'",
+            "import { viem } from './viem.ts'",
+            'delete globalThis.BroadcastChannel',
+            "globalThis.document = { cookie: '' }",
+            "globalThis.location = new URL('https://app.example.com/')",
+            'const session = (id) => {',
+            '  const owner = Secp256k1.randomPrivateKey()',
+            '  const privateKey = Secp256k1.randomPrivateKey()',
+            "  const authorization = KeyAuthorization.from({ address: Address.fromPublicKey(Secp256k1.getPublicKey({ privateKey })), chainId: 42431n, expiry: Math.floor(Date.now() / 1000) + 3600, type: 'secp256k1' })",
+            '  const signature = Secp256k1.sign({ payload: KeyAuthorization.getSignPayload(authorization), privateKey: owner })',
+            '  return Session.from({',
+            '    accessKey: { account: Address.fromPublicKey(Secp256k1.getPublicKey({ privateKey: owner })), chainId: 42431, keyAuthorization: KeyAuthorization.toRpc(KeyAuthorization.from(authorization, { signature })), privateKey },',
+            "    accessToken: 'access-token',",
+            '    expiresAt: Date.now() + 3_600_000,',
+            "    user: { email: id + '@example.com', id },",
+            '  })',
+            '}',
+            'const memory = Store.memory()',
+            'const store = Store.from({',
+            '  getItem: (key) => memory.getItem(key),',
+            '  removeItem: (key) => memory.removeItem(key),',
+            '  setItem: (key, value) => memory.setItem(key, value),',
+            '})',
+            'const save = (session) => store.setItem(\'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]\', { state: { session }, version: 0 })',
+            "await save(session('user_1'))",
+            'const create = async () => {',
+            '  const accounts = Accounts.create({',
+            '    chain: 42431,',
+            "    clientId: 'https://app.example.com',",
+            '    fetch: async () => new Response(null, { status: 200 }),',
+            '    plugins: [',
+            '      viem({',
+            '        retry: false,',
+            '        transport: custom({',
+            '          request({ method }) {',
+            "            if (method === 'eth_sendRawTransaction') sends += 1",
+            '            // The read of the access key before its registration returns 5 words.',
+            "            return Promise.resolve('0x' + '00'.repeat(method === 'eth_call' ? 160 : 32))",
+            '          },',
+            '        }),',
+            '      }),',
+            '    ],',
+            '    store,',
+            "    url: 'http://127.0.0.1:9',",
+            '  })',
+            '  await accounts.session.get()',
+            '  return accounts',
+            '}',
+            'let sends = 0',
+            'const signs = {',
+            "  message: (accounts) => accounts.viem.signMessage({ message: 'hello' }),",
+            '  // The transaction names each field that a fill returns, so its signature follows at once.',
+            '  transaction: (accounts) => accounts.viem.sendTransaction({ calls: [{ to: accounts.viem.account.address }], chainId: 42431, gas: 100_000n, maxFeePerGas: 1n, maxPriorityFeePerGas: 1n, nonce: 1, nonceKey: 0n }),',
+            '}',
+            'const first = await create()',
+            'const tabs = { message: await create(), transaction: await create() }',
+            'const run = async (kind) => {',
+            '  const { name } = await signs[kind](tabs[kind]).then(() => ({ name: null }), (error) => error.cause ?? error)',
+            '  const { session: held, status } = tabs[kind].session.status.get()',
+            '  return { error: name, status, user: held?.user.id ?? null }',
+            '}',
+            "const before = [await run('message'), await run('transaction'), sends]",
+            `if (${JSON.stringify(change)} === 'sign-out') await first.signOut()`,
+            "else await save(session('user_2'))",
+            "const after = [await run('message'), await run('transaction'), sends]",
+            'process.stdout.write(JSON.stringify({ after, before }))',
+            'process.exit(0)',
+          ].join('\n'),
+          loader: 'ts',
+          resolveDir: import.meta.dirname,
+        },
+        write: false,
+      })
+      const result = ChildProcess.spawnSync(
+        process.execPath,
+        ['--input-type=module'],
+        { encoding: 'utf8', input: output.outputFiles[0]!.text },
+      )
+      if (result.status !== 0) throw new Error(result.stderr)
+
+      const answer = JSON.parse(result.stdout) as unknown
+      if (change === 'sign-out')
+        expect(answer).toMatchInlineSnapshot(`
+          {
+            "after": [
+              {
+                "error": "Accounts.SignedOutError",
+                "status": "signedOut",
+                "user": null,
+              },
+              {
+                "error": "Accounts.SignedOutError",
+                "status": "signedOut",
+                "user": null,
+              },
+              1,
+            ],
+            "before": [
+              {
+                "error": null,
+                "status": "signedIn",
+                "user": "user_1",
+              },
+              {
+                "error": null,
+                "status": "signedIn",
+                "user": "user_1",
+              },
+              1,
+            ],
+          }
+        `)
+      else
+        expect(answer).toMatchInlineSnapshot(`
+          {
+            "after": [
+              {
+                "error": "Plugins.viem.AccountChangedError",
+                "status": "signedIn",
+                "user": "user_2",
+              },
+              {
+                "error": "Plugins.viem.AccountChangedError",
+                "status": "signedIn",
+                "user": "user_2",
+              },
+              1,
+            ],
+            "before": [
+              {
+                "error": null,
+                "status": "signedIn",
+                "user": "user_1",
+              },
+              {
+                "error": null,
+                "status": "signedIn",
+                "user": "user_1",
+              },
+              1,
+            ],
+          }
+        `)
+    },
+  )
 
   test('rejects a transaction with AccountChangedError when the session changes to another account during its fill', async () => {
     const store = Store.memory()
