@@ -410,13 +410,21 @@ export function create(options: create.Options): create.ReturnType {
   // The accounts that a change with `localAccount` committed, which no write holds. A later change
   // that keeps the same account, such as a refresh, keeps it out of the store too.
   const localAccounts = new WeakSet<object>()
+  // The chain of each account that a read of the store returned, when its record names one.
+  const accountChains = new WeakMap<object, number>()
+  // The stored account of another chain, by the instance's own account that stands in for it. A save
+  // that keeps the instance's account, such as a refresh's, writes the stored one back.
+  const storedAccounts = new WeakMap<object, TempoAccount.TempoAccount>()
   const writes = store
     ? queue(store, {
+        chainId,
+        chains: accountChains,
         get getFn() {
           return options.getFn
         },
         guest: options.guest === true,
         local: localAccounts,
+        others: storedAccounts,
       })
     : undefined
   // The lock of `exclusive` without Web Locks, for a store without a `lock` of its own.
@@ -684,6 +692,42 @@ export function create(options: create.Options): create.ReturnType {
   /** Returns the machine's context. */
   const context = () => actor!.getSnapshot().context
 
+  /**
+   * Returns `stored` with the account of the instance's chain. Contexts on one store, such as a
+   * browser's tabs, can select different chains, and an account's address can differ by chain. The
+   * account of `current` thus replaces an account that another context saved on its own chain.
+   * Without one, the session holds no account until its next read.
+   */
+  function withOwnAccount(
+    stored: Session.Any | undefined,
+    current?: Session.Any,
+  ): Session.Any | undefined {
+    // An earlier read's stored account can have left the store since.
+    if (current?.account) storedAccounts.delete(current.account)
+    if (!stored?.account) return stored
+    // The account beside an access key belongs to that access key's chain. A local or guest
+    // session's account is the same on every chain.
+    if (stored.accessKey || !Session.tempoId(stored)) return stored
+    const chain = accountChains.get(stored.account)
+    if (chain === undefined) return stored
+
+    const { account, ...rest } = stored
+    const own =
+      current &&
+      !current.accessKey &&
+      Session.subject(current) === Session.subject(stored)
+        ? current.account
+        : undefined
+    if (chain === chainId()) {
+      // The store holds the account of the instance's chain again, so the next save keeps it.
+      if (own) localAccounts.delete(own)
+      return stored
+    }
+    if (!own) return rest
+    storedAccounts.set(own, account)
+    return { ...rest, account: own }
+  }
+
   /** Runs `onSignIn` hooks while tracking active runs in the session machine. */
   async function runSignIn(session: Session.Any) {
     if (!onSignIn) return
@@ -941,7 +985,7 @@ export function create(options: create.Options): create.ReturnType {
         return undefined
       }
       const session = loaded
-        ? selected(stored?.session, { chainId: chainId() })
+        ? selected(withOwnAccount(stored?.session), { chainId: chainId() })
         : stored?.session
       const expired = session !== undefined && Session.expired(session)
       actor.send({
@@ -1189,9 +1233,11 @@ export function create(options: create.Options): create.ReturnType {
       writes.storage.getItem(name),
       chainLoaded(),
     ])
-    const stored = read?.session
-    options.onStored?.(stored)
     const current = context().session
+    const stored = loaded
+      ? withOwnAccount(read?.session, current)
+      : read?.session
+    options.onStored?.(stored)
     // A change in this instance during the read, such as a sign-in, is newer than what it read. A
     // sign-out in progress here reads the store again under the lock, and ends a session that
     // another context saved after it, such as another tab's refresh of the session that ends.
@@ -1418,7 +1464,7 @@ export function create(options: create.Options): create.ReturnType {
         : undefined
     }
     if (options.logout || !read) return undefined
-    const { stored } = read
+    const stored = loaded ? withOwnAccount(read.stored, current) : read.stored
     if (options.revoked && stored && Session.tempoId(stored)) return undefined
     // A message that waited for the lock before a refusal reads the session that the refusal ended,
     // which the store keeps until the end of the refusal takes the lock after it.
@@ -3446,7 +3492,9 @@ export function create(options: create.Options): create.ReturnType {
                 const stored = machines.arranged({
                   chainId: loaded ? chainId() : undefined,
                   current,
-                  stored: read?.session,
+                  stored: loaded
+                    ? withOwnAccount(read?.session, current)
+                    : read?.session,
                 })
                 actor.send({
                   grantId: read?.grantId,
@@ -3926,7 +3974,7 @@ export function create(options: create.Options): create.ReturnType {
       })
       const module = await writes.storage.load(value)
       try {
-        return writes.storage.decode(value, module)?.session
+        return withOwnAccount(writes.storage.decode(value, module)?.session)
       } catch {
         return undefined
       }
@@ -5097,6 +5145,11 @@ const signedOut_status: Session.Status<Session.Any> = {
  */
 type Saved = {
   state: {
+    /**
+     * The chain of the session's account. Absent without an account, beside an access key, which
+     * names its own chain, and in the records of earlier releases.
+     */
+    accountChainId?: number | undefined
     /** The grant that issued these tokens. Earlier records have none. */
     grantId?: string | undefined
     session:
@@ -5485,6 +5538,9 @@ function queue(store: Store, options: queue.Options = {}) {
       // signed out, so its session never holds a kind that its type excludes.
       if (session && Session.guest(session) && !options.guest)
         return { grantId: undefined, session: undefined }
+      const { accountChainId } = value.state ?? {}
+      if (session?.account && typeof accountChainId === 'number')
+        options.chains?.set(session.account, accountChainId)
       return {
         grantId:
           typeof value.state?.grantId === 'string'
@@ -5520,9 +5576,13 @@ function queue(store: Store, options: queue.Options = {}) {
     snapshot(record: unknown) {
       const value = record as Saved | null | undefined
       if (value == null) return value
-      const { grantId, session } = value.state ?? {}
+      const { accountChainId, grantId, session } = value.state ?? {}
       return {
-        state: { grantId, session: session && { ...session } },
+        state: {
+          accountChainId,
+          grantId,
+          session: session && { ...session },
+        },
         version: value.version,
       }
     },
@@ -5553,14 +5613,26 @@ function queue(store: Store, options: queue.Options = {}) {
       session: Session.Any | undefined,
       grantId: string | undefined,
       { expected }: CommitOptions = {},
-    ) =>
-      enqueue(async () => {
-        // The write leaves out an account that only the instance holds, and keeps the rest.
-        const local =
-          !!session?.account && !!options.local?.has(session.account)
-        const saved = local ? { ...session, account: undefined } : session
+    ) => {
+      // The write leaves out an account that only the instance holds, and keeps an account that the
+      // store holds for another context's chain.
+      const saved = (() => {
+        if (!session?.account) return session
+        const other = options.others?.get(session.account)
+        if (other) return { ...session, account: other }
+        if (options.local?.has(session.account))
+          return { ...session, account: undefined }
+        return session
+      })()
+      // A switch after the save can change the chain before the write runs, so the save reads it.
+      const accountChainId =
+        saved?.account && !saved.accessKey
+          ? (options.chains?.get(saved.account) ?? options.chainId?.())
+          : undefined
+      return enqueue(async () => {
         const next = {
           state: {
+            ...(accountChainId === undefined ? {} : { accountChainId }),
             ...(session && grantId ? { grantId } : {}),
             session: await toSaved(saved),
           },
@@ -5580,17 +5652,27 @@ function queue(store: Store, options: queue.Options = {}) {
             return { result: undefined, value: next }
           return { result: { value: held }, value }
         })
-      }, session),
+      }, session)
+    },
     storage,
   }
 }
 
 declare namespace queue {
   type Options = TempoAccount.deserialize.Options & {
+    /** Returns the instance's chain, which names the chain of an account that it saves. */
+    chainId?: (() => number) | undefined
+    /** The chain of each account that a read returned. Each read adds its own. */
+    chains?: Pick<WeakMap<object, number>, 'get' | 'set'> | undefined
     /** Whether the instance holds guest sessions. Without it, a stored guest session reads as signed out. */
     guest?: boolean | undefined
     /** The accounts that only the instance holds, which no write saves. Defaults to none. */
     local?: Pick<WeakSet<object>, 'has'> | undefined
+    /**
+     * The account of another chain that the store holds, by the instance's account. A write saves it
+     * in place of the instance's. Defaults to none.
+     */
+    others?: Pick<WeakMap<object, TempoAccount.TempoAccount>, 'get'> | undefined
   }
 }
 
