@@ -994,6 +994,254 @@ describe('BackendSessions.create', () => {
     expect(saved).toMatchInlineSnapshot(`"session_1"`)
   })
 
+  test('keeps a SIWE sign-in in progress beside a session that an end keeps, on a store without `update`', async () => {
+    const { update: _, ...memory } = Store.memory()
+    const sessions = BackendSessions.create(
+      Accounts.create({
+        clientId: 'https://app.example.com',
+        url: 'http://127.0.0.1:9',
+      }).config,
+      { store: Store.from(memory) },
+    )
+    const id = 'session_1'
+    const now = Date.now()
+    const payload = Base64.fromString(
+      JSON.stringify({ iat: Math.floor(now / 1000) }),
+      { pad: false, url: true },
+    )
+    await sessions.save({
+      id,
+      session: Session.from({
+        accessToken: `e30.${payload}.signature`,
+        expiresAt: now + 3_600_000,
+        user: { email: 'user@example.com', id: 'user_1' },
+      }),
+    })
+    await sessions.issue({
+      challenge: { expiresAt: now + 600_000, message: 'message' },
+      id,
+    })
+
+    // Tempo ID issued the session's tokens after the cutoff of the end.
+    await sessions.end({ id, issuedAt: now - 60_000, revoke: false })
+    const kept = await sessions.get({ id })
+    await sessions.save({
+      id,
+      session: {
+        address: '0x0000000000000000000000000000000000000001',
+        chainId: 42431,
+        expiresAt: now + 3_600_000,
+        issuedAt: now,
+        message: 'message',
+        method: 'siwe',
+      },
+    })
+
+    expect({
+      kept: kept?.method,
+      saved: (await sessions.get({ id }))?.method,
+    }).toMatchInlineSnapshot(`
+      {
+        "kept": "tempo-id",
+        "saved": "siwe",
+      }
+    `)
+  })
+
+  test('leaves no SIWE session that an end of another process overtook when the store refuses its deletion, and throws the error of a store that refuses its ended marker too', async () => {
+    const config = Accounts.create({
+      clientId: 'https://app.example.com',
+      url: 'http://127.0.0.1:9',
+    }).config
+    const id = 'session_1'
+    const key = `tempo-id:session:${id}`
+    /** Returns the outcome of the save, and the session it leaves, on a store that refuses `refused`. */
+    async function run(refused: readonly ('deletion' | 'marker')[]) {
+      const { update: _, ...memory } = Store.memory()
+      const other = BackendSessions.create(config, {
+        store: Store.from(memory),
+      })
+      const own = BackendSessions.create(config, {
+        store: Store.from({
+          ...memory,
+          async removeItem(name) {
+            if (name === key && refused.includes('deletion'))
+              throw new Error('Refused deletion.')
+            await memory.removeItem(name)
+          },
+          async setItem(name, value, options) {
+            if (name === key) {
+              const marker = (value as { expiresAt: number }).expiresAt === 0
+              if (marker && refused.includes('marker'))
+                throw new Error('Refused marker.')
+              // The other process ends the sign-in between its check and the write of its session.
+              if (!marker) await other.end({ id })
+            }
+            await memory.setItem(name, value, options)
+          },
+        }),
+      })
+      const now = Date.now()
+      await own.issue({
+        challenge: { expiresAt: now + 600_000, message: 'message' },
+        id,
+      })
+      const saved = await own
+        .save({
+          id,
+          session: {
+            address: '0x0000000000000000000000000000000000000001',
+            chainId: 42431,
+            expiresAt: now + 3_600_000,
+            issuedAt: now,
+            message: 'message',
+            method: 'siwe',
+          },
+        })
+        .then(
+          () => 'saved',
+          (error: Error) => error.name,
+        )
+      return [saved, (await other.get({ id }))?.method ?? 'no session']
+    }
+
+    expect({
+      deletion: await run(['deletion']),
+      marker: await run(['deletion', 'marker']),
+      none: await run([]),
+    }).toMatchInlineSnapshot(`
+      {
+        "deletion": [
+          "Accounts.PendingNotFoundError",
+          "no session",
+        ],
+        "marker": [
+          "Error",
+          "siwe",
+        ],
+        "none": [
+          "Accounts.PendingNotFoundError",
+          "no session",
+        ],
+      }
+    `)
+  })
+
+  test('keeps the session that another process stores under the ID of a SIWE session that an end overtook, on a store without `update`', async () => {
+    const config = Accounts.create({
+      clientId: 'https://app.example.com',
+      url: 'http://127.0.0.1:9',
+    }).config
+    const { update: _, ...memory } = Store.memory()
+    const id = 'session_1'
+    const now = Date.now()
+    const other = BackendSessions.create(config, { store: Store.from(memory) })
+    const own = BackendSessions.create(config, {
+      store: Store.from({
+        ...memory,
+        async setItem(key, value, options) {
+          if (key !== `tempo-id:session:${id}`)
+            return memory.setItem(key, value, options)
+          // The other process ends the sign-in before the write, and signs in again after it.
+          await other.end({ id })
+          await memory.setItem(key, value, options)
+          await other.save({
+            id,
+            session: Session.from({
+              accessToken: 'access-token',
+              expiresAt: now + 3_600_000,
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          })
+        },
+      }),
+    })
+    await own.issue({
+      challenge: { expiresAt: now + 600_000, message: 'message' },
+      id,
+    })
+
+    const saved = await own
+      .save({
+        id,
+        session: {
+          address: '0x0000000000000000000000000000000000000001',
+          chainId: 42431,
+          expiresAt: now + 3_600_000,
+          issuedAt: now,
+          message: 'message',
+          method: 'siwe',
+        },
+      })
+      .then(
+        () => 'saved',
+        (error: Error) => error.name,
+      )
+
+    expect({
+      saved,
+      session: (await other.get({ id }))?.method,
+    }).toMatchInlineSnapshot(`
+      {
+        "saved": "Accounts.PendingNotFoundError",
+        "session": "tempo-id",
+      }
+    `)
+  })
+
+  test('drops an ended session from the index of its `sid` before it throws for a refused deletion of the SIWE sign-in, on a store without `update`', async () => {
+    const { config } = Accounts.create({
+      clientId: 'https://app.example.com',
+      url: 'http://127.0.0.1:9',
+    })
+    const { update: _, ...memory } = Store.memory()
+    const sessions = BackendSessions.create(config, {
+      store: Store.from({
+        ...memory,
+        async removeItem(key) {
+          if (key.startsWith('tempo-id:siwe:'))
+            throw new Error('Refused deletion.')
+          await memory.removeItem(key)
+        },
+      }),
+    })
+    const id = 'session_1'
+    const sid = 'sid_1'
+    const payload = Base64.fromString(JSON.stringify({ sid }), {
+      pad: false,
+      url: true,
+    })
+    await sessions.save({
+      id,
+      session: Session.from({
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 3_600_000,
+        idToken: `e30.${payload}.signature`,
+        user: { email: 'user@example.com', id: 'user_1' },
+      }),
+      tag: 'tag_1',
+    })
+    await sessions.link({ id, sid })
+    const linked = (await memory.getItem(`tempo-id:sid:${sid}`)) !== undefined
+
+    const ended = await sessions.end({ id }).then(
+      () => 'ended',
+      (error: Error) => error.message,
+    )
+
+    expect({
+      ended,
+      index: await memory.getItem(`tempo-id:sid:${sid}`),
+      linked,
+    }).toMatchInlineSnapshot(`
+      {
+        "ended": "Refused deletion.",
+        "index": undefined,
+        "linked": true,
+      }
+    `)
+  })
+
   test('keeps a session whose client assertion fails before its refresh reaches Tempo ID', async () => {
     const requests: string[] = []
     const server = Http.createServer((request, response) => {

@@ -2883,6 +2883,118 @@ describe('fetch with siwe', () => {
     `)
   })
 
+  test('POST /logout on another process ends a SIWE verification that stores its session meanwhile, on a store without `update`', async () => {
+    /** Returns the responses, and whether the verification left a session, at a sign-out during `during`. */
+    async function run(during: 'deletion' | 'save') {
+      const entered = Promise.withResolvers<void>()
+      const gate = Promise.withResolvers<void>()
+      const { update: _, ...memory } = Store.memory()
+      const sid = 'tempo-id:session:'
+      const signIn = 'tempo-id:siwe:'
+      // Each process reaches the store over its own connection, whose call of one key is slow.
+      const connection = (slow: {
+        key: string
+        method: 'removeItem' | 'setItem'
+      }) =>
+        Store.from({
+          ...memory,
+          async removeItem(key) {
+            if (slow.method === 'removeItem' && key.startsWith(slow.key)) {
+              entered.resolve()
+              await gate.promise
+            }
+            await memory.removeItem(key)
+          },
+          async setItem(key, value, options) {
+            if (slow.method === 'setItem' && key.startsWith(slow.key)) {
+              entered.resolve()
+              await gate.promise
+            }
+            await memory.setItem(key, value, options)
+          },
+        })
+      const [own, other] =
+        during === 'save'
+          ? [
+              siweInstance({
+                store: connection({ key: sid, method: 'setItem' }),
+              }),
+              siweInstance({ store: Store.from(memory) }),
+            ]
+          : [
+              siweInstance({ store: Store.from(memory) }),
+              siweInstance({
+                store: connection({ key: signIn, method: 'removeItem' }),
+              }),
+            ]
+      const account = privateKeyToAccount(generatePrivateKey())
+      const challenge = await own.handler.fetch(
+        new Request(`${origin}/accounts/auth/siwe/challenge`, {
+          headers: { origin },
+          method: 'POST',
+        }),
+      )
+      const { message } = (await challenge.json()) as { message: string }
+      const id = cookies(challenge).match(/__Host-tempo-id\.siwe=([^;]+)/)![1]!
+      const signature = await account.signMessage({ message })
+      const verify = () =>
+        own.handler.fetch(
+          new Request(`${origin}/accounts/auth/siwe/verify`, {
+            body: JSON.stringify({
+              address: account.address,
+              message,
+              signature,
+            }),
+            headers: { cookie: cookies(challenge), origin },
+            method: 'POST',
+          }),
+        )
+      const logout = () =>
+        other.handler.fetch(
+          new Request(`${origin}/accounts/auth/logout`, {
+            headers: { cookie: cookies(challenge), origin },
+            method: 'POST',
+          }),
+        )
+
+      // The first request waits for its slow call while the second runs to its end.
+      const [first, second] =
+        during === 'save' ? [verify, logout] : [logout, verify]
+      const waiting = first()
+      await entered.promise
+      const ran = await second()
+      gate.resolve()
+      const waited = await waiting
+
+      const [logoutStatus, verifyStatus] =
+        during === 'save'
+          ? [ran.status, waited.status]
+          : [waited.status, ran.status]
+      return {
+        logout: logoutStatus,
+        session: (await own.backend.get({ id }))?.method,
+        verify: verifyStatus,
+      }
+    }
+
+    // The sign-out ends between the verification's read of the sign-in and its write of the session.
+    expect(await run('save')).toMatchInlineSnapshot(`
+      {
+        "logout": 204,
+        "session": undefined,
+        "verify": 400,
+      }
+    `)
+    // The verification ends between the start and the end of the sign-out's deletion of the sign-in.
+    expect(await run('deletion')).toMatchInlineSnapshot(`
+      {
+        "logout": 204,
+        "session": undefined,
+        "verify": 200,
+      }
+    `)
+  })
+
   test('POST /logout answers 503, and deletes the cookies, when the store fails to delete the SIWE sign-in', async () => {
     const memory = Store.memory()
     // The store refuses the deletion of each session's entry.
