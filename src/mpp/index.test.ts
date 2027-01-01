@@ -2951,6 +2951,38 @@ describe('mpp', () => {
     expect(Payer.active(renewed, started)).toBe(true)
   })
 
+  test('identifies a request only with tokens of the user and the resource that it started with', () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const started = resourceSession({ id: 'first', owner })
+    const resource = 'https://other.example/mcp'
+
+    expect({
+      anotherResource: Payer.identifies(
+        resourceSession({ id: 'second', owner, resource }),
+        started,
+      ),
+      anotherUser: Payer.identifies(
+        {
+          ...resourceSession({ id: 'second', owner }),
+          user: { email: 'other@example.com', id: 'user_2' },
+        },
+        started,
+      ),
+      refreshed: Payer.identifies(
+        resourceSession({ id: 'second', owner }),
+        started,
+      ),
+      signedOut: Payer.identifies(undefined, started),
+    }).toMatchInlineSnapshot(`
+      {
+        "anotherResource": false,
+        "anotherUser": false,
+        "refreshed": true,
+        "signedOut": false,
+      }
+    `)
+  })
+
   test('keeps a session manager paying with its access key once a chain switch moves the access key to `accessKeys`', async () => {
     const store = Store.memory()
     const accounts = instance({ store })
@@ -9724,6 +9756,458 @@ describe('mpp', () => {
     `)
   })
 
+  test.each([
+    { by: 'the instance', resource: 'another' },
+    { by: 'the instance', resource: 'the same' },
+    { by: 'another process on the store', resource: 'another' },
+    { by: 'another process on the store', resource: 'the same' },
+  ] as const)(
+    'sends the tokens of the session to an origin of `identity.scope` with the paid retry only for the resource that the request started with: $by signs in for $resource resource during the request',
+    async ({ by, resource }) => {
+      const owner = Secp256k1.randomPrivateKey()
+      const first = resourceSession({ id: 'first', owner })
+      const second = resourceSession({
+        id: 'second',
+        owner,
+        resource:
+          resource === 'another' ? 'https://other.example/mcp' : undefined,
+      })
+      const memory = Store.memory()
+      await memory.setItem(name, { state: { session: first }, version: 0 })
+      const endpoint = await identityApi({
+        // The user signs in again while the request waits for its challenge.
+        async unpaid() {
+          if (by === 'the instance') await accounts.renew.commit(second)
+          else
+            await memory.setItem(name, {
+              state: { session: second },
+              version: 0,
+            })
+        },
+      })
+      const accounts = instance({
+        identity: { scope: [endpoint.origin] },
+        // The store sends no change, as a store of another process.
+        store: Store.from({
+          getItem: (key) => memory.getItem(key),
+          removeItem: (key) => memory.removeItem(key),
+          setItem: (key, value) => memory.setItem(key, value),
+        }),
+      })
+
+      const response = await accounts.fetch(`${endpoint.origin}/fortune`)
+
+      expect(response.status).toMatchInlineSnapshot(`200`)
+      if (resource === 'another')
+        expect(endpoint.requests).toMatchInlineSnapshot(`
+          [
+            "unpaid, access token: first, ID token: first",
+            "paid, access token: undefined, ID token: undefined",
+          ]
+        `)
+      else
+        expect(endpoint.requests).toMatchInlineSnapshot(`
+        [
+          "unpaid, access token: first, ID token: first",
+          "paid, access token: second, ID token: second",
+        ]
+      `)
+    },
+  )
+
+  test('sends no access token of another resource with the paid retry when another sign-in for the resource of the request lands at any point of the read of the access token', async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const paid = new Set<string | undefined>()
+
+    // Each run signs in again later by one turn of the microtask queue, from before the read of the
+    // access token to after the paid retry.
+    for (let turns = 0; turns < 80; turns++) {
+      const memory = Store.memory()
+      await memory.setItem(name, {
+        state: { session: resourceSession({ id: 'first', owner }) },
+        version: 0,
+      })
+      let status: 'armed' | 'idle' = 'idle'
+      let renewal: Promise<void> | undefined
+      const endpoint = await identityApi({
+        async unpaid() {
+          await accounts.renew.commit(
+            resourceSession({
+              id: 'second',
+              owner,
+              resource: 'https://other.example/mcp',
+            }),
+          )
+          status = 'armed'
+        },
+      })
+      const accounts = instance({
+        identity: { scope: [endpoint.origin] },
+        store: Store.from({
+          async getItem(key) {
+            const value = await memory.getItem(key)
+            // The charge reads the session before the access key signs.
+            if (status === 'armed' && key === name) {
+              status = 'idle'
+              renewal = (async () => {
+                for (let turn = 0; turn < turns; turn++) await Promise.resolve()
+                await accounts.renew.commit(
+                  resourceSession({ id: 'third', owner }),
+                )
+              })()
+            }
+            return value
+          },
+          removeItem: (key) => memory.removeItem(key),
+          setItem: (key, value) => memory.setItem(key, value),
+        }),
+      })
+
+      await accounts.fetch(`${endpoint.origin}/fortune`)
+      await renewal
+      paid.add(endpoint.requests[1])
+    }
+
+    expect([...paid]).toMatchInlineSnapshot(`
+      [
+        "paid, access token: third, ID token: third",
+        "paid, access token: undefined, ID token: undefined",
+      ]
+    `)
+  })
+
+  test('sends a request that carries a payment credential to an origin of `identity.scope` once, without the tokens of a sign-in for another resource during the call', async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const store = Store.memory()
+    await store.setItem(name, {
+      state: { session: resourceSession({ id: 'first', owner }) },
+      version: 0,
+    })
+    const endpoint = await identityApi({ free: true })
+    const accounts = instance({
+      identity: { scope: [endpoint.origin] },
+      store,
+    })
+    await accounts.session.get()
+
+    const pending = Promise.all(
+      [
+        { 'Payment-Authorization': 'Payment credential' },
+        { 'PAYMENT-SIGNATURE': 'credential' },
+        { 'X-PAYMENT': 'credential' },
+      ].map((headers) =>
+        accounts
+          .fetch(`${endpoint.origin}/notes`, { headers })
+          .then((response) => response.status)
+          .catch((error: unknown) => error),
+      ),
+    )
+    // The sign-in keeps the access key of the session.
+    await accounts.renew.commit({
+      ...resourceSession({
+        id: 'second',
+        owner,
+        resource: 'https://other.example/mcp',
+      }),
+      accessKey: accounts.renew.get()!.accessKey,
+    })
+
+    expect(await pending).toMatchInlineSnapshot(`
+      [
+        200,
+        200,
+        200,
+      ]
+    `)
+    expect(endpoint.requests).toMatchInlineSnapshot(`
+      [
+        "paid, access token: undefined, ID token: undefined",
+        "paid, access token: undefined, ID token: undefined",
+        "paid, access token: undefined, ID token: undefined",
+      ]
+    `)
+  })
+
+  test('sends no request to an origin of `identity.scope` for a call that starts before a sign-in for another resource, and sends the new tokens with the next call', async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const first = resourceSession({ id: 'first', owner })
+    const store = Store.memory()
+    await store.setItem(name, { state: { session: first }, version: 0 })
+    const endpoint = await identityApi()
+    const accounts = instance({
+      identity: { scope: [endpoint.origin] },
+      store,
+    })
+    await accounts.session.get()
+
+    const pending = accounts
+      .fetch(`${endpoint.origin}/fortune`)
+      .catch((error: unknown) => error)
+    // The sign-in keeps the access key of the session.
+    await accounts.renew.commit({
+      ...resourceSession({
+        id: 'second',
+        owner,
+        resource: 'https://other.example/mcp',
+      }),
+      accessKey: accounts.renew.get()!.accessKey,
+    })
+    const error = await pending
+    const before = endpoint.requests.length
+    await accounts.fetch(`${endpoint.origin}/fortune`)
+
+    expect({ before, error }).toMatchInlineSnapshot(`
+      {
+        "before": 0,
+        "error": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+      }
+    `)
+    expect(endpoint.requests).toMatchInlineSnapshot(`
+      [
+        "unpaid, access token: second, ID token: second",
+        "paid, access token: second, ID token: second",
+      ]
+    `)
+  })
+
+  test('sends no token from a session manager to an origin of `identity.scope` after a sign-in for another resource, and sends the new tokens from a later manager', async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const store = Store.memory()
+    await store.setItem(name, {
+      state: { session: resourceSession({ id: 'first', owner }) },
+      version: 0,
+    })
+    const endpoint = await identityApi({ free: true })
+    const accounts = instance({
+      identity: { scope: [endpoint.origin] },
+      store,
+    })
+    await accounts.session.get()
+    const manager = accounts.mpp.session()
+
+    await manager.fetch(`${endpoint.origin}/notes`)
+    // A refresh keeps the resource, so the manager sends the new tokens.
+    await accounts.renew.commit(resourceSession({ id: 'refreshed', owner }))
+    await manager.fetch(`${endpoint.origin}/notes`)
+    await accounts.renew.commit(
+      resourceSession({
+        id: 'second',
+        owner,
+        resource: 'https://other.example/mcp',
+      }),
+    )
+    const error = await manager
+      .fetch(`${endpoint.origin}/notes`)
+      .catch((error: unknown) => error)
+    // A request with a credential, such as the close of a channel, goes out without the tokens.
+    await manager.fetch(`${endpoint.origin}/close`, {
+      headers: { 'Payment-Authorization': 'Payment credential' },
+      method: 'POST',
+    })
+    await accounts.mpp.session().fetch(`${endpoint.origin}/notes`)
+
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.SignedOutError: The client's account is signed out. Sign in before sending.]`,
+    )
+    expect(endpoint.requests).toMatchInlineSnapshot(`
+      [
+        "unpaid, access token: first, ID token: first",
+        "unpaid, access token: refreshed, ID token: refreshed",
+        "paid, access token: undefined, ID token: undefined",
+        "unpaid, access token: second, ID token: second",
+      ]
+    `)
+  })
+
+  test('sends no token to an origin of `identity.scope` with the retry of a spent limit once another process on the store signs in for another resource', async () => {
+    const token = '0x20c0000000000000000000000000000000000000'
+    const owner = Secp256k1.randomPrivateKey()
+    const memory = Store.memory()
+    await memory.setItem(name, {
+      state: {
+        session: resourceSession({
+          id: 'first',
+          limits: [{ limit: 1_000_000n, token }],
+          owner,
+        }),
+      },
+      version: 0,
+    })
+    const endpoint = await identityApi({ amount: '0.5' })
+    // The node refuses the charge for the spent limit of the first access key, once another process
+    // saved its session, whose access key holds a limit that covers the charge.
+    const transport = custom(
+      {
+        async request(request: { method: string }) {
+          if (request.method !== 'eth_fillTransaction')
+            throw new Error(`The node does not answer ${request.method}.`)
+          await memory.setItem(name, {
+            state: {
+              session: resourceSession({
+                id: 'second',
+                limits: [{ limit: 10_000_000n, token }],
+                owner,
+                resource: 'https://other.example/mcp',
+              }),
+            },
+            version: 0,
+          })
+          throw new RpcRequestError({
+            body: request,
+            error: {
+              code: 3,
+              data: encodeErrorResult({
+                abi: Abis.accountKeychain,
+                errorName: 'SpendingLimitExceeded',
+              }),
+              message: 'execution reverted',
+            },
+            url: 'http://127.0.0.1:9',
+          })
+        },
+      },
+      { retryCount: 0 },
+    )
+    const codes: unknown[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      plugins: [
+        viem({ transport }),
+        device({ onCode: (code) => void codes.push(code) }),
+        mpp({ identity: { scope: [endpoint.origin] } }),
+      ],
+      // The store sends no change, as a store of another process.
+      store: Store.from({
+        getItem: (key) => memory.getItem(key),
+        removeItem: (key) => memory.removeItem(key),
+        setItem: (key, value) => memory.setItem(key, value),
+      }),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const error = await accounts
+      .fetch(`${endpoint.origin}/fortune`)
+      .catch((error: unknown) => error)
+
+    expect({ codes, error: (error as Error).name }).toMatchInlineSnapshot(`
+      {
+        "codes": [],
+        "error": "Accounts.SignedOutError",
+      }
+    `)
+    expect(endpoint.requests).toMatchInlineSnapshot(`
+      [
+        "unpaid, access token: first, ID token: first",
+      ]
+    `)
+  })
+
+  test('sends no request from a session manager that starts during the renewal of an expired session to an origin of `identity.scope` once another process on the store signs in for another resource, and sends the new tokens from a later manager', async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const memory = Store.memory()
+    const save = (session: Session.Any) =>
+      memory.setItem(name, { state: { session }, version: 0 })
+    await save({
+      ...resourceSession({ id: 'first', owner }),
+      accessKey: session({ expiry: -60, owner }).accessKey,
+    })
+    const endpoint = await identityApi({ free: true })
+    const accounts = instance({
+      identity: { scope: [endpoint.origin] },
+      // The store sends no change, as a store of another process.
+      store: Store.from({
+        getItem: (key) => memory.getItem(key),
+        removeItem: (key) => memory.removeItem(key),
+        setItem: (key, value) => memory.setItem(key, value),
+      }),
+    })
+    // The read keeps the session, whose access key expired, for its renewal.
+    await accounts.session.get()
+    await save(
+      resourceSession({
+        id: 'second',
+        owner,
+        resource: 'https://other.example/mcp',
+      }),
+    )
+    const manager = accounts.mpp.session()
+
+    const error = await manager
+      .fetch(`${endpoint.origin}/notes`)
+      .catch((error: unknown) => error)
+    await accounts.mpp.session().fetch(`${endpoint.origin}/notes`)
+
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.SignedOutError: The client's account is signed out. Sign in before sending.]`,
+    )
+    expect(endpoint.requests).toMatchInlineSnapshot(`
+      [
+        "unpaid, access token: second, ID token: second",
+      ]
+    `)
+  })
+
+  test.each([
+    { credential: false, scoped: false },
+    { credential: true, scoped: true },
+  ])(
+    'sends the first request of a session manager that starts during the renewal of an expired session, without the tokens of another process on the store that signs in for another resource: %j',
+    async ({ credential, scoped }) => {
+      const owner = Secp256k1.randomPrivateKey()
+      const memory = Store.memory()
+      const save = (session: Session.Any) =>
+        memory.setItem(name, { state: { session }, version: 0 })
+      await save({
+        ...resourceSession({ id: 'first', owner }),
+        accessKey: session({ expiry: -60, owner }).accessKey,
+      })
+      const endpoint = await identityApi({ free: true })
+      const accounts = instance({
+        identity: {
+          scope: [scoped ? endpoint.origin : 'https://api.example.com'],
+        },
+        // The store sends no change, as a store of another process.
+        store: Store.from({
+          getItem: (key) => memory.getItem(key),
+          removeItem: (key) => memory.removeItem(key),
+          setItem: (key, value) => memory.setItem(key, value),
+        }),
+      })
+      // The read keeps the session, whose access key expired, for its renewal.
+      await accounts.session.get()
+      await save(
+        resourceSession({
+          id: 'second',
+          owner,
+          resource: 'https://other.example/mcp',
+        }),
+      )
+
+      const response = await accounts.mpp
+        .session()
+        .fetch(`${endpoint.origin}/notes`, {
+          headers: credential
+            ? { 'Payment-Authorization': 'Payment credential' }
+            : {},
+        })
+
+      expect(response.status).toMatchInlineSnapshot(`200`)
+      if (credential)
+        expect(endpoint.requests).toMatchInlineSnapshot(`
+          [
+            "paid, access token: undefined, ID token: undefined",
+          ]
+        `)
+      else
+        expect(endpoint.requests).toMatchInlineSnapshot(`
+        [
+          "unpaid, access token: undefined, ID token: undefined",
+        ]
+      `)
+    },
+  )
+
   test('sends the paid retry without identity to an endpoint of `identity.scope` that takes the credential in Authorization', async () => {
     const store = Store.memory()
     await store.setItem(name, {
@@ -10394,6 +10878,8 @@ function server(
     /** The challenge text that the credential echoes. */
     description?: string | undefined
     hold?: Promise<void> | undefined
+    /** The realm of the challenges. Defaults to `'mpp.test'`. */
+    realm?: string | undefined
     /** Whether the endpoint takes credentials in `Payment-Authorization`, beside an access token. */
     requiresAuth?: boolean | undefined
   } = {},
@@ -10415,7 +10901,7 @@ function server(
         store: MppxStore.memory(),
       }),
     ],
-    realm: 'mpp.test',
+    realm: options.realm ?? 'mpp.test',
     ...(options.requiresAuth ? { requiresAuth: true } : {}),
     secretKey: crypto.randomUUID(),
   })
@@ -10764,11 +11250,15 @@ function repriced(options: {
   return { amounts, fetch, nonces }
 }
 
-/** Returns a plugin whose `commit` commits a session, as the `viem` plugin's limit renewal does. */
+/**
+ * Returns a plugin whose `commit` commits a session, as the `viem` plugin's limit renewal does, and whose
+ * `get` returns the session that the instance holds.
+ */
 function renew() {
   return Plugin.from({
     actions: (context) => ({
       commit: (value: Session.Any) => context.session.change().commit(value),
+      get: () => context.session.get(),
     }),
     id: 'renew',
   })
@@ -10818,6 +11308,92 @@ function session(options: {
     accessToken: 'access-token',
     expiresAt: Date.now() + 60 * 60 * 1000,
     user: { email: 'user@example.com', id: 'user_1' },
+  })
+}
+
+/**
+ * Returns an HTTP API that challenges each unpaid request for a charge, and accepts each credential.
+ * `requests` records whether each request carries a credential, and the `jti` of its access token and
+ * its ID token.
+ */
+async function identityApi(
+  options: {
+    /** The amount of the charge, in the units of its token. Defaults to `'0'`, a proof. */
+    amount?: string | undefined
+    /** Whether the API serves each request without a charge. Defaults to `false`. */
+    free?: boolean | undefined
+    /** Runs before the challenge of each unpaid request. */
+    unpaid?: (() => Promise<void>) | undefined
+  } = {},
+) {
+  const { amount, free = false, unpaid } = options
+  const requests: string[] = []
+  const api = Http.createServer((request, response) => {
+    void (async () => {
+      const paid = [
+        'payment-authorization',
+        'payment-signature',
+        'x-payment',
+      ].some((header) => request.headers[header] !== undefined)
+      requests.push(
+        [
+          paid ? 'paid' : 'unpaid',
+          `access token: ${tokenId(request.headers.authorization?.split(' ')[1])}`,
+          `ID token: ${tokenId(request.headers['tempo-id-token'])}`,
+        ].join(', '),
+      )
+      if (paid || free) return response.end('content')
+      await unpaid?.()
+      const challenge = await payment.fetch(`${origin}${request.url}`)
+      response.writeHead(
+        challenge.status,
+        Object.fromEntries(challenge.headers),
+      )
+      response.end()
+    })()
+  })
+  await new Promise<void>((resolve) => api.listen(0, '127.0.0.1', resolve))
+  onTestFinished(
+    () => new Promise<void>((resolve) => api.close(() => resolve())),
+  )
+  const origin = `http://127.0.0.1:${(api.address() as Net.AddressInfo).port}`
+  const payment = server({ amount, realm: '127.0.0.1', requiresAuth: true })
+  return { origin, requests }
+}
+
+/** Returns the `jti` of a token, or `undefined` without a token. */
+function tokenId(token: string | string[] | undefined) {
+  if (typeof token !== 'string') return undefined
+  const claims = JSON.parse(Base64.toString(token.split('.')[1] ?? '')) as {
+    jti: string
+  }
+  return claims.jti
+}
+
+/** Returns a session of `user_1` whose access token names `resource`, and whose tokens hold `id`. */
+function resourceSession(options: {
+  /** The `jti` of the access token and the ID token. */
+  id: string
+  /** The token limits of the access key. Absent, the access key spends any token. */
+  limits?: KeyAuthorization.KeyAuthorization['limits']
+  owner: Hex.Hex
+  /** The resource of the access token. Defaults to `https://api.example/mcp`. */
+  resource?: string | undefined
+}) {
+  const { id, limits, owner, resource = 'https://api.example/mcp' } = options
+  const exp = Math.floor(Date.now() / 1000) + 3600
+  const jwt = (claims: object) =>
+    [{ alg: 'RS256' }, { ...claims, exp, jti: id, sub: 'user_1' }]
+      .map((part) =>
+        Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+      )
+      .concat('signature')
+      .join('.')
+  return Session.from({
+    ...session({ expiry: 3600, limits, owner }),
+    accessToken: jwt({ aud: [resource] }),
+    idToken: jwt({ aud: 'https://app.example.com' }),
+    receivedAt: Date.now(),
   })
 }
 

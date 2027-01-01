@@ -212,6 +212,8 @@ The example's `login` reads the saved session first. If the session holds an acc
 
 A command that sends with the access key, such as the example's `send`, awaits <SourceLink name="session.get" path="src/Accounts.ts">`session.get()`</SourceLink> first. A transfer before the read throws <SourceLink name="SignedOutError" path="src/Accounts.ts">`Accounts.SignedOutError`</SourceLink>. The <SourceLink name="viem" path="src/plugins/viem.ts">`viem`</SourceLink> plugin adds the token actions, as [Send with Viem's token actions](/docs/guides/payments/self-managed#send-with-viems-token-actions) shows.
 
+If several runs of the CLI send at once, such as in two terminals, their transfers land one after another.
+
 :::code-group
 
 ```ts [index.ts]
