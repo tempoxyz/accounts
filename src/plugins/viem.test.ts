@@ -606,6 +606,69 @@ describe('viem', () => {
       .toEqual(['0xf4240', '0x2faf080'])
   })
 
+  test('keeps the stored limits of an earlier change when the read before a write fails, and joins them at the next write', async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const store = Store.memory()
+    const a = sharedInstance({ log: [], name: 'a', owner, store })
+    await a.dialog.signIn()
+    const accessKey = (await a.session.get())!.accessKey!
+    const key = {
+      accessKey: accessKey.keyAuthorization.keyId,
+      address: accessKey.account,
+      chainId: accessKey.chainId,
+    }
+    const name = `tempo-id:registered:${JSON.stringify([42431, key.address.toLowerCase(), key.accessKey.toLowerCase()])}`
+    await store.setItem(name, {
+      expiresAt: 0,
+      limits: [{ limit: '0x2faf080', token: Tokens.pathusd(42431).address }],
+    })
+    // The reads of the mark fail until `recover`, such as while a remote store is unreachable.
+    let failing = true
+    let failed = 0
+    const b = sharedInstance({
+      log: [],
+      name: 'b',
+      owner,
+      store: Store.from({
+        ...store,
+        async getItem(key) {
+          if (key === name && failing) {
+            failed++
+            throw new Error('The store is unreachable.')
+          }
+          return store.getItem(key)
+        },
+      }),
+    })
+    await b.session.get()
+    const { registrations } = b.viem[
+      ViemSettings.settings as never
+    ] as unknown as viem.Settings
+
+    registrations.change(key, {
+      limits: [{ limit: 1_000_000n, token: Tokens.alphausd(42431).address }],
+    })
+    await expect.poll(() => failed).toBe(2)
+    failing = false
+    registrations.change(key, {
+      limits: [
+        {
+          limit: 2_000_000n,
+          token: '0x20c0000000000000000000000000000000000002',
+        },
+      ],
+    })
+
+    await expect
+      .poll(async () => {
+        const mark = (await store.getItem(name)) as {
+          limits: readonly { limit: string }[]
+        }
+        return mark.limits.map((entry) => entry.limit)
+      })
+      .toEqual(['0x1e8480', '0x2faf080', '0xf4240'])
+  })
+
   test('joins the limits of a message with the limits of an earlier change, and leaves out a malformed limit', async () => {
     const store = Store.memory()
     const accounts = sharedInstance({

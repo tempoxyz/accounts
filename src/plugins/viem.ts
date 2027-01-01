@@ -1027,9 +1027,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           const held = store()
           // Another tab can have saved limits that this instance never read, since the default store
           // of a page sends no messages. Only a page changes limits, so no other write reads first.
+          // A failed read rejects, so the write keeps the record whose limits it could not read, and
+          // the instance keeps its mark for a later write.
           const saved =
             page || registration.limits
-              ? await (async () => held?.getItem(name))().catch(() => undefined)
+              ? await (async () => held?.getItem(name))()
               : undefined
           const joined = joinLimits([
             registration.limits,

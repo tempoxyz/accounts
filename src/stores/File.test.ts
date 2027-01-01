@@ -693,6 +693,79 @@ describe('Store.file', () => {
     `)
   })
 
+  test('behavior: lock takes over at once from a process that a signal ended during its hold, such as Ctrl+C, and waits for one that runs', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() => Fs.rm(directory, { force: true, recursive: true }))
+    const path = Path.join(directory, 'store.json')
+    // The process holds the lock until a signal ends it, which runs no `exit` listener.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as File from './File.ts'",
+          `const store = File.create(${JSON.stringify(path)})`,
+          "await store.lock('key', () => {",
+          "  console.log('held')",
+          '  return new Promise((resolve) => setTimeout(resolve, 60_000))',
+          '})',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+    const child = ChildProcess.spawn(process.execPath, ['--input-type=module'])
+    onTestFinished(() => void child.kill('SIGKILL'))
+    const closed = new Promise<NodeJS.Signals | null>((resolve) =>
+      child.on('close', (_, signal) => resolve(signal)),
+    )
+    const held = new Promise<void>((resolve) =>
+      child.stdout.once('data', () => resolve()),
+    )
+    child.stdin.end(output.outputFiles[0]!.text)
+    await held
+    const store = File.create(path)
+
+    const running = await store.lock!('key', () => Promise.resolve('taken'), {
+      signal: AbortSignal.timeout(200),
+    }).catch((error: Error) => error.name)
+    child.kill('SIGINT')
+    const signal = await closed
+    // The lock of an ended process goes stale only after 10 seconds.
+    const ended = await store.lock!('key', () => Promise.resolve('taken'), {
+      signal: AbortSignal.timeout(2_000),
+    }).catch((error: Error) => error.name)
+
+    expect({ ended, running, signal }).toMatchInlineSnapshot(`
+      {
+        "ended": "taken",
+        "running": "TimeoutError",
+        "signal": "SIGINT",
+      }
+    `)
+  })
+
+  test('behavior: lock waits for the lock of a process on another machine, whose process ID names no process here', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() => Fs.rm(directory, { force: true, recursive: true }))
+    const store = File.create(Path.join(directory, 'store.json'))
+    // A folder that machines share, such as a mounted home directory, holds the other one's lock.
+    await store.lock!('key', async () => {
+      const [name] = await Fs.readdir(directory)
+      const lock = Path.join(directory, name!)
+      await Fs.writeFile(lock, `${crypto.randomUUID()} 999999999 other-machine`)
+    })
+
+    const taken = await store.lock!('key', () => Promise.resolve('taken'), {
+      signal: AbortSignal.timeout(200),
+    }).catch((error: Error) => error.name)
+
+    expect(taken).toMatchInlineSnapshot(`"TimeoutError"`)
+  })
+
   test('behavior: sends one refresh for two processes on one file, whose Web Locks span one process', async () => {
     const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
     const path = Path.join(directory, 'store.json')

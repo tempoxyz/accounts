@@ -298,7 +298,14 @@ export function passkey(options: passkey.Options = {}) {
             signal.addEventListener('abort', abort, { once: true })
           })
           const credential = await Promise.race([
-            signingIn ? prompt(request, show) : show(request),
+            (async () => {
+              if (!signingIn) return await show(request)
+              const credential = await prompt(request, show)
+              // The assertion starts a Tempo ID session, whose cookie the response of a logout in
+              // progress would remove. The prompt shows meanwhile.
+              if (checked) await context.session.loggedOut()
+              return credential
+            })(),
             aborted,
           ]).finally(() => {
             if (abort) signal?.removeEventListener('abort', abort)
@@ -887,7 +894,9 @@ export function passkey(options: passkey.Options = {}) {
          * response, with no request after it: the account that the access key names, else the one
          * that Tempo ID selects for the app. Without an access key, a Tempo ID that predates the
          * account in that response is read once more. The request names the chain that `switchChain`
-         * selected, also in another instance on the same store, such as another tab.
+         * selected, also in another instance on the same store, such as another tab. During a
+         * `signOut({ everywhere: true })` of the instance that emptied the session, the prompt
+         * shows at once, and the assertion follows the logout.
          *
          * A refusal of Tempo ID after the sign-in has `signedIn: true`, and empties the session. A
          * response that the call refuses after the sign-in, such as one without the challenge's

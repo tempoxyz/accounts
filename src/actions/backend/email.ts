@@ -67,9 +67,9 @@ export declare namespace sendCode {
 
 /**
  * Signs the user in with the emailed code, from the app's backend, and returns the user's tokens.
- * The first sign-in of an address creates the user, and each sign-in creates the user's first
- * Tempo Account if the user holds none. The access key must fit the headless ceiling. A passkey-owned
- * account throws `webauthn_required`, since no page signs its access key.
+ * The first sign-in of an address creates the user, and no Tempo Account. The access key must fit
+ * the headless ceiling. An access key for a user without an account throws `rejected`, and one for a
+ * passkey-owned account throws `webauthn_required`, since no page signs it. Both spend the code.
  *
  * @throws {Accounts.RequestError} With `invalid_client` and status 0, before any request, when the
  *   instance holds no `clientSecret` or `clientAssertion`.
