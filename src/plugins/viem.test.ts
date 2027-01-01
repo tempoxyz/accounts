@@ -3741,6 +3741,87 @@ describe('viem', () => {
     `)
   })
 
+  test('pay of a fixed session rejects with SignedOutError for an access key that expires during the fill, or AccessKeyRequiredError while an access key on another chain lives', async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const token = Tokens.ousd(4217).address
+    const outcomes: Record<string, unknown> = {}
+
+    for (const [name, accessKeys] of [
+      ['alone', undefined],
+      ['another chain', [createAccessKey({ chainId: 42431, owner })]],
+    ] as const) {
+      // At least a second before the access key expires, so the payment starts while it lives.
+      const accessKey = createAccessKey({
+        chainId: 4217,
+        expiry: 2,
+        limits: [{ limit: 100_000_000n, token }],
+        owner,
+      })
+      const expiry = Number(accessKey.keyAuthorization.expiry) * 1000
+      const sent: string[] = []
+      const node = payTransport({ sent, sponsored: false })({})
+      const accounts = Accounts.create({
+        chain: 4217,
+        clientId: 'https://app.example.com',
+        plugins: [
+          viem({
+            transport: custom(
+              {
+                async request(args) {
+                  // The node answers the fill once the access key expired.
+                  if (args.method === 'eth_fillTransaction')
+                    await expect
+                      .poll(() => Date.now() > expiry, { timeout: 5_000 })
+                      .toBe(true)
+                  return node.request(args as never)
+                },
+              },
+              { retryCount: 0 },
+            ),
+          }),
+        ],
+        store: Store.memory(),
+        url: 'http://127.0.0.1:9',
+      })
+
+      const error = await accounts
+        .pay({
+          amount: '1',
+          session: Session.from({
+            accessKey,
+            ...(accessKeys ? { accessKeys } : {}),
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+          to: '0x000000000000000000000000000000000000dEaD',
+          token: 'ousd',
+        })
+        .then(
+          () => undefined,
+          (error: Error) => error.name,
+        )
+      outcomes[name] = { error, sent }
+    }
+
+    expect(outcomes).toMatchInlineSnapshot(`
+      {
+        "alone": {
+          "error": "Accounts.SignedOutError",
+          "sent": [
+            "eth_fillTransaction",
+          ],
+        },
+        "another chain": {
+          "error": "Accounts.AccessKeyRequiredError",
+          "sent": [
+            "eth_fillTransaction",
+          ],
+        },
+      }
+    `)
+  })
+
   test('releases the hold of a registration once the node refuses its fill for a revoked access key, so the next payment fills at once', async () => {
     const memory = Store.memory()
     const log: string[] = []

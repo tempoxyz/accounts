@@ -4738,6 +4738,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           })()
           if (ended instanceof PaymentAbortError) throw ended.reason
           if (ended) throw ended
+          // Outside a page, the client refuses an access key that expires during the payment before the
+          // node receives its transaction. Viem's error holds the instance's error among its causes.
+          const lapsed = page ? error : lapsedCause(error)
+          if (lapsed !== error) throw lapsed
           const resolvable =
             retry.classify(error) !== undefined ||
             retry.errorName(error) === 'CallNotAllowed'
