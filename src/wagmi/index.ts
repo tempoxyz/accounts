@@ -417,6 +417,10 @@ export declare namespace tempoId {
      * A refused refresh token ends the session, and the read throws the refusal of the access
      * token.
      *
+     * wagmi's `reconnect` drops an error of this call. The connector therefore emits a failed read
+     * of the Tempo Account as wagmi's `error` at a reconnect, before it throws. If the
+     * session stays, the next `connect` or `reconnect` reads the account again.
+     *
      * @throws {AccountUnavailableError} When the session holds no access key, and Tempo ID returned
      *   no Tempo Account for the app. A third-party client ID, such as an origin, sends no read, so
      *   it throws for every session without an access key.
@@ -1313,9 +1317,37 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       })().catch(rethrowRejection)
       if (!session) throw new SignInIncompleteError()
 
-      const address = addressOf(await withAccount(session))
-      if (!address) throw new AccountUnavailableError()
-      return address
+      const actor = getInstance().session.actor
+      const started = actor?.getSnapshot().context
+      try {
+        const address = addressOf(await withAccount(session))
+        if (!address) throw new AccountUnavailableError()
+        return address
+      } catch (error) {
+        // wagmi drops an error of this call at its `reconnect`, as it drops one of `isAuthorized`. A
+        // sign-out or a sign-in that overtakes the read is no failure of it, also where the read
+        // then fails or finds no account. A refusal that ends the session is one.
+        const overtaken =
+          error instanceof Accounts.SupersededError ||
+          (!!started &&
+            InternalSession.machines.overtaken({
+              current: actor!.getSnapshot().context,
+              excused: 0,
+              restore: true,
+              started,
+            }))
+        // wagmi's `error` carries an `Error`, and the store can reject with any value.
+        if (isReconnecting && !overtaken)
+          config.emitter.emit('error', {
+            error:
+              error instanceof Error
+                ? error
+                : new Error('The read of the Tempo Account failed.', {
+                    cause: error,
+                  }),
+          })
+        throw error
+      }
     }
 
     /**

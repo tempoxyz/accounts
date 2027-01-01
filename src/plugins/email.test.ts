@@ -408,6 +408,89 @@ describe('email', () => {
     }
   })
 
+  test('signIn on a backend signs a new user in without the default access key, which Tempo ID refuses after it spent the code, and still sends an access key of the call', async () => {
+    const requests: string[] = []
+    const server = Http.createServer((request, response) => {
+      let body = ''
+      request.on('data', (chunk) => {
+        body += chunk
+      })
+      request.on('end', () => {
+        const accessKey = new URLSearchParams(body).has('key_authorization')
+        requests.push(
+          `${request.method} ${request.url} ${accessKey ? 'with' : 'without'} an access key`,
+        )
+        response.setHeader('content-type', 'application/json')
+        // Tempo ID grants a backend no access key for a user without a Tempo Account.
+        if (accessKey) {
+          response.statusCode = 400
+          return response.end(
+            JSON.stringify({
+              error: 'invalid_request',
+              error_description: 'No Tempo Account.',
+              reason: 'rejected',
+            }),
+          )
+        }
+        const payload = {
+          aud: 'client_acme',
+          email: 'user@example.com',
+          exp: Math.floor(Date.now() / 1000) + 600,
+          iss: url,
+          sub: 'user_1',
+        }
+        response.end(
+          JSON.stringify({
+            access_token: 'access-token',
+            expires_in: 3600,
+            id_token: `e30.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.c2ln`,
+            token_type: 'Bearer',
+          }),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'client_acme',
+      clientSecret: 'client-secret',
+      plugins: [email()],
+      url,
+    })
+    const parameters = { code: '123456', email: 'user@example.com' }
+
+    try {
+      const signedIn = await accounts.email.signIn(parameters).then(
+        (session) => session.user.id,
+        (error: Accounts.RequestError) => error.reason,
+      )
+      const named = await accounts.email
+        .signIn({
+          ...parameters,
+          accessKey: { limits: [{ limit: '1', token: 'ousd' }] },
+        })
+        .then(
+          (session) => session.user.id,
+          (error: Accounts.RequestError) => error.reason,
+        )
+
+      expect({ named, requests, signedIn }).toMatchInlineSnapshot(`
+        {
+          "named": "rejected",
+          "requests": [
+            "POST /oauth2/token without an access key",
+            "POST /oauth2/token with an access key",
+          ],
+          "signedIn": "user_1",
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
   test('Actions.email.signIn with a link sends no request once a change superseded it', async () => {
     const requests: string[] = []
     const error = await EmailActions.signIn(
@@ -739,14 +822,15 @@ describe('email', () => {
   })
 
   // Signs `user_1` in on an instance whose server verifies each code as `user_2`, and answers a
-  // revocation once `revoke` resolves.
+  // revocation once `revoke` resolves, and a logout once `logout` does.
   async function switching(
     options: {
+      logout?: Promise<void>
       revoke?: Promise<void>
       store?: ReturnType<typeof Store.memory>
     } = {},
   ) {
-    const { revoke, store = Store.memory() } = options
+    const { logout, revoke, store = Store.memory() } = options
     const requests: string[] = []
     const claims = { email: 'second@example.com', sub: 'user_2' }
     const server = Http.createServer((request, response) => {
@@ -755,6 +839,11 @@ describe('email', () => {
       response.setHeader('content-type', 'application/json')
       if (request.url === '/oauth2/revoke')
         return void Promise.resolve(revoke).then(() => response.end('{}'))
+      if (request.url === '/v1/auth/logout')
+        return void Promise.resolve(logout).then(() => {
+          requests.push('logout answered')
+          response.end('{}')
+        })
       if (request.url !== '/v1/auth/code/verify') return response.end('{}')
       const payload = {
         ...claims,
@@ -863,6 +952,42 @@ describe('email', () => {
         {
           "signedIn": "Accounts.SupersededError",
           "verified": false,
+        }
+      `)
+    } finally {
+      await close()
+    }
+  })
+
+  test('signIn sends the code once the logout of a signOut with `everywhere` settles, so its response ends no new Tempo ID session', async () => {
+    const answer = Promise.withResolvers<void>()
+    const { accounts, close, requests, signIn, url } = await switching({
+      logout: answer.promise,
+    })
+    try {
+      const signingOut = accounts.signOut({ everywhere: true })
+      await expect.poll(() => requests.includes('/v1/auth/logout')).toBe(true)
+      const signingIn = signIn()
+      // Each round trip leaves the sign-in the time to send its own request.
+      for (let index = 0; index < 5; index++) await fetch(`${url}/ping`)
+      answer.resolve()
+      const signedIn = await signingIn
+      await signingOut
+
+      expect({
+        requests: requests.filter((path) => path !== '/ping'),
+        session: (await accounts.session.get())?.user.id,
+        signedIn,
+      }).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "/oauth2/revoke",
+            "/v1/auth/logout",
+            "logout answered",
+            "/v1/auth/code/verify",
+          ],
+          "session": "user_2",
+          "signedIn": "user_2",
         }
       `)
     } finally {
@@ -2266,6 +2391,33 @@ describe('email', () => {
             "requests": [
               "/v1/auth/code",
               "/v1/auth/code/verify",
+            ],
+          }
+        `)
+      } finally {
+        await close()
+      }
+    })
+
+    test('rejects signIn with an access key before its request on a chain that Tempo ID refused as unlisted, since a new passkey account can return', async () => {
+      const { accounts, close, remove, requests, store, url } = await bundled()
+
+      try {
+        remove()
+        // Another instance on the store saved Tempo ID's refusal of the chain.
+        await store.setItem(`tempo-id:unlisted:${url}`, {
+          42431: Date.now() + 60_000,
+        })
+        await accounts.email.sendCode({ email: 'user@example.com' })
+        const error = await accounts.email
+          .signIn({ code: '123456', email: 'user@example.com' })
+          .catch((error: NodeJS.ErrnoException) => error.code)
+
+        expect({ error, requests }).toMatchInlineSnapshot(`
+          {
+            "error": "ERR_MODULE_NOT_FOUND",
+            "requests": [
+              "/v1/auth/code",
             ],
           }
         `)

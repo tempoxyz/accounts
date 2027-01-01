@@ -94,6 +94,28 @@ describe('accessKey', () => {
     },
   )
 
+  test.each([
+    ['no access key, for an instance without one', {}, undefined, undefined],
+    [
+      "the instance's access key",
+      { accessKey: permissions },
+      undefined,
+      permissions,
+    ],
+    ["the call's access key", {}, permissions, permissions],
+  ] as const)(
+    'resolves %s, for a sign-in of a backend',
+    (_, instance, requested, expected) => {
+      const accessKey = SignIn.accessKey(
+        context(instance as Accounts.create.Options),
+        requested,
+        { backend: true },
+      )
+
+      expect(accessKey).toEqual(expected)
+    },
+  )
+
   test('throws a TypeError for an access key beside `account: false`', () => {
     expect(() =>
       SignIn.accessKey(context({}), permissions, { account: false }),

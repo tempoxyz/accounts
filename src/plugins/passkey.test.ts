@@ -1132,6 +1132,167 @@ describe('passkey', () => {
     `)
   })
 
+  test("signIn and prepare's signIn send the assertion once the logout of a signOut with everywhere settles, so its response ends no new Tempo ID session", async () => {
+    /** Signs in once the sign-out empties the session, as a form does, and returns the requests. */
+    async function run(options: {
+      logout: () => Response
+      start: (
+        accounts: Accounts.Accounts<readonly [ReturnType<typeof passkey>]>,
+      ) => Promise<unknown>
+    }) {
+      const log: string[] = []
+      const answer = Promise.withResolvers<void>()
+      const prompted = Promise.withResolvers<void>()
+      const accounts = Accounts.create({
+        chain: 1337,
+        clientId: 'first-party-app',
+        fetch: async (input) => {
+          const { pathname } = new URL(
+            input instanceof Request ? input.url : input,
+          )
+          log.push(pathname)
+          if (pathname === '/v1/auth/passkey/options')
+            return Response.json({ options: serialized })
+          if (pathname === '/v1/auth/logout') {
+            await answer.promise
+            log.push('logout answered')
+            return options.logout()
+          }
+          if (pathname === '/v1/auth/passkey/verify')
+            return Response.json({
+              result: {
+                authorization: {
+                  tokens: {
+                    access_token: 'access-token-2',
+                    expires_in: 3600,
+                    id_token: idToken,
+                    refresh_token: 'refresh-token-2',
+                  },
+                  type: 'tokens',
+                },
+                type: 'authorization',
+              },
+              user: { id: 'user_2' },
+            })
+          return Response.json({})
+        },
+        plugins: [
+          passkey({
+            getFn: () => {
+              prompted.resolve()
+              return Promise.resolve(assertion)
+            },
+          }),
+          committer(),
+        ],
+        store: Store.memory(),
+        url: 'https://id.example.com',
+      })
+      await accounts.test.commit()
+
+      const signingOut = accounts
+        .signOut({ everywhere: true })
+        .catch(() => undefined)
+      await expect
+        .poll(() => accounts.session.status.get().status)
+        .toBe('signedOut')
+      const signingIn = options.start(accounts).catch((error: Error) => error)
+      // The prompt shows during the logout, which answers a round trip later.
+      await prompted.promise
+      await expect.poll(() => log.includes('/v1/auth/logout')).toBe(true)
+      answer.resolve()
+      await Promise.all([signingIn, signingOut])
+
+      return { log, user: (await accounts.session.get())?.user.id }
+    }
+    const idToken = `e30.${Buffer.from(
+      JSON.stringify({
+        aud: 'first-party-app',
+        email: 'user@example.com',
+        exp: Math.floor(Date.now() / 1000) + 600,
+        iss: 'https://id.example.com',
+        sub: 'user_2',
+      }),
+    ).toString('base64url')}.c2ln`
+    const serialized = Authentication.serializeOptions(
+      Authentication.getOptions({ challenge: '0x01', rpId: 'example.com' }),
+    )
+    const assertion = {
+      authenticatorAttachment: 'platform',
+      id: 'Y3JlZGVudGlhbC0x',
+      rawId: new TextEncoder().encode('credential-1').buffer,
+      response: {
+        authenticatorData: new TextEncoder().encode('data').buffer,
+        clientDataJSON: new TextEncoder().encode(
+          '{"type":"webauthn.get","challenge":"AQ"}',
+        ).buffer,
+        signature: new Uint8Array([
+          0x30,
+          0x44,
+          0x02,
+          0x20,
+          ...new Uint8Array(32).fill(0x11),
+          0x02,
+          0x20,
+          ...new Uint8Array(32).fill(0x22),
+        ]).buffer,
+      },
+      type: 'public-key',
+    } as never
+
+    expect({
+      prepared: await run({
+        logout: () => Response.json({}),
+        start: ({ passkey }) =>
+          passkey.prepare({ accessKey: false, available: true }).signIn(),
+      }),
+      refused: await run({
+        logout: () => Response.json({ error: 'server_error' }, { status: 500 }),
+        start: ({ passkey }) => passkey.signIn({ accessKey: false }),
+      }),
+      signedIn: await run({
+        logout: () => Response.json({}),
+        start: ({ passkey }) => passkey.signIn({ accessKey: false }),
+      }),
+    }).toMatchInlineSnapshot(`
+      {
+        "prepared": {
+          "log": [
+            "/oauth2/revoke",
+            "/v1/auth/logout",
+            "/v1/auth/passkey/options",
+            "logout answered",
+            "/v1/auth/passkey/verify",
+            "/v1/account",
+          ],
+          "user": "user_2",
+        },
+        "refused": {
+          "log": [
+            "/oauth2/revoke",
+            "/v1/auth/logout",
+            "/v1/auth/passkey/options",
+            "logout answered",
+            "/v1/auth/passkey/verify",
+            "/v1/account",
+          ],
+          "user": "user_2",
+        },
+        "signedIn": {
+          "log": [
+            "/oauth2/revoke",
+            "/v1/auth/logout",
+            "/v1/auth/passkey/options",
+            "logout answered",
+            "/v1/auth/passkey/verify",
+            "/v1/account",
+          ],
+          "user": "user_2",
+        },
+      }
+    `)
+  })
+
   test('signIn with a signal keeps no abort listener on it once the call settles, so a long-lived signal holds none', async () => {
     const accounts = create()
     const controller = new AbortController()
