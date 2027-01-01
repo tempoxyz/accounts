@@ -1333,6 +1333,60 @@ describe('viem', () => {
     `)
   })
 
+  test('keeps the protocol nonce of a transfer with an explicit nonce key of 0, also beside another transfer in flight or with `shared`', async () => {
+    const session = Session.from({
+      accessKey: createAccessKey({
+        chainId: 4217,
+        owner: Secp256k1.randomPrivateKey(),
+      }),
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+    const nonceKeys: string[] = []
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      plugins: [
+        backend({ store: Store.memory() }),
+        viem({
+          transport: custom(
+            {
+              // oxlint-disable-next-line typescript/require-await
+              async request(args: { method: string; params?: unknown }) {
+                if (args.method === 'eth_fillTransaction')
+                  nonceKeys.push(
+                    (args.params as readonly [{ nonceKey?: string }])[0]
+                      .nonceKey ?? 'protocol',
+                  )
+                // The refusal ends each transaction, so no fill waits for an earlier one to land.
+                throw Object.assign(new Error('execution reverted'), {
+                  code: 3,
+                })
+              },
+            },
+            { retryCount: 0 },
+          ),
+        }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+    // The client of a fixed session is \`shared\`, so its other transfers take an expiring nonce.
+    const client = accounts.viem({ session })
+
+    await client.sendTransaction(transaction).catch(() => undefined)
+    await client
+      .sendTransaction({ ...transaction, nonceKey: 0n })
+      .catch(() => undefined)
+
+    expect(nonceKeys).toMatchInlineSnapshot(`
+      [
+        "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "0x0",
+      ]
+    `)
+  })
+
   test('claims the protocol nonce of each chain apart, so a transfer of another chain waits for no claim of another instance on the origin', async () => {
     const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
     onTestFinished(() =>

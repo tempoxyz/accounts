@@ -877,6 +877,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               const chainId = prepared.chainId ?? prepared.chain?.id
               const { concurrent, entry } = startSend(sender)
               const expiring = await (async () => {
+                // An explicit nonce key of 0 asks for the protocol nonce, which a caller can need.
+                if (nonceKey === 0n) return false
                 // An expiring nonce would end the transaction before its caller expects it to land.
                 if (outlasts(prepared)) return false
                 if (concurrent) return true
