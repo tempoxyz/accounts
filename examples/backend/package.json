@@ -8,7 +8,7 @@
   },
   "dependencies": {
     "accounts": "^1.0.0-alpha.2",
-    "hono": "^4.13.16",
+    "hono": "^4.13.28",
     "viem": "^2.58.6"
   },
   "devDependencies": {
