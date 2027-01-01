@@ -280,9 +280,10 @@ export declare namespace RetryClosedError {
  * The access key attaches its key authorization to transactions until the chain registers the
  * access key. While a transaction of the instance attaches it, the fill of another that attaches it
  * waits until the first transaction's receipt or failure, for up to 5 seconds. So does the fill of
- * another instance on a `store` with `lock`, or of another tab where Web Locks exist. A fill that no
- * signature follows within 1 second, such as a preview, holds no later fill. Once the first lands,
- * the second fills without the key authorization. After the wait, a transaction with an expiring
+ * another instance on a `store` with `lock`, or of another tab where Web Locks exist. After an
+ * asynchronous send, such as `sendTransaction`, the waiting fill of the same instance reads that
+ * receipt itself. A fill that no signature follows within 1 second, such as a preview, holds no
+ * later fill. Once the first lands, the second fills without the key authorization. After the wait, a transaction with an expiring
  * nonce, such as an MPP charge, reads the mark of the access key in the store. For any other, the
  * node refuses the fill as registered, and Viem fills it again. A receipt of a transaction that attaches
  * it, or a fill that the node refuses for a registered access key, marks the access key in the
@@ -546,6 +547,13 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       // The registration of each asynchronous send that carries an authorization, by its hash, until
       // a read of its receipt shows whether the chain applied it.
       const landing = new Map<string, Registration>()
+      // The registrations whose waiting fills read the receipt of such a send, so they share one read.
+      const confirming = new Set<string>()
+      // The count of fills of each registration that wait for its hold, so the reads of the receipts
+      // end once none waits.
+      const waiters = new Map<string, number>()
+      // The hashes whose receipt read of {@link confirm} is in flight, so no hash has two at once.
+      const reading = new Set<string>()
       // The hold of the latest fill of each registration that carries its authorization, with the
       // name of its transaction by nonce and calls, which the transaction's signature takes. A
       // later fill replaces the entry, so a slow signature of an earlier fill names no hold.
@@ -1302,6 +1310,68 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       context.session.status.subscribe(follow)
 
       /**
+       * Records the receipt `receipt` of the transaction `hash`, if an asynchronous send of it carried
+       * an authorization. Changes nothing without a receipt.
+       */
+      function land(hash: string, receipt: unknown) {
+        const registration = receipt
+          ? landing.get(hash.toLowerCase())
+          : undefined
+        if (!registration) return
+        landing.delete(hash.toLowerCase())
+        if (included(receipt)) mark(registration)
+        else fail(registration)
+      }
+
+      /**
+       * Reads the receipts of the asynchronous sends that carry the registration `name` every
+       * `options.interval` milliseconds, while the hold lasts and a fill waits for it. The app can read
+       * that receipt with another client, such as wagmi's own, so only this read shows the instance
+       * that the transaction landed. The fills that wait for one registration share the reads. A
+       * failed read changes nothing, and a read that does not settle holds back no read of another hash.
+       */
+      async function confirm(
+        name: string,
+        options: {
+          interval: number
+          read: (hash: string) => Promise<unknown>
+        },
+      ) {
+        const { interval, read } = options
+        const actor = filling.get(name)
+        if (!actor || confirming.has(name)) return
+        confirming.add(name)
+        try {
+          while (
+            !machines.free(actor.getSnapshot()) &&
+            (waiters.get(name) ?? 0) > 0
+          ) {
+            // Send responses arrive in any order, so the latest one can be of an expired hold. Each
+            // hash is a transaction of its own, so the reads of all of them repeat no call. A read
+            // still in flight, such as one that never settles, holds back only its own hash.
+            for (const [hash, registration] of landing) {
+              if (registration.name !== name || reading.has(hash)) continue
+              reading.add(hash)
+              // The loop awaits no read. A transport can throw synchronously, which must not end
+              // the reads.
+              void Promise.resolve()
+                .then(() => read(hash))
+                .then(
+                  (receipt) => land(hash, receipt),
+                  () => undefined,
+                )
+                .finally(() => reading.delete(hash))
+            }
+            await waitFor(actor, machines.free, { timeout: interval }).catch(
+              () => undefined,
+            )
+          }
+        } finally {
+          confirming.delete(name)
+        }
+      }
+
+      /**
        * Waits until no other transaction carries the authorization of the registration `name`, and
        * holds it for the fill that starts. Returns the hold's count, and the function that reports
        * the fill's result to its own hold, or `undefined` once a transaction of this instance
@@ -1312,6 +1382,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       async function hold(
         name: string,
         options: {
+          /** Starts the reads of {@link confirm} for the transaction that holds the registration. */
+          confirm: () => void
           /**
            * Whether the fill names an expiring nonce, so it can start beside the next fill. A fill of
            * the protocol nonce, or of another nonce key, takes the next nonce of a sequence that the
@@ -1375,9 +1447,17 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             taken = context.holds
             break
           }
-          await waitFor(actor, machines.free, wait).catch(() => {
-            if (signal?.aborted) throw Signal.aborted(signal)
-          })
+          waiters.set(name, (waiters.get(name) ?? 0) + 1)
+          options.confirm()
+          await waitFor(actor, machines.free, wait)
+            .catch(() => {
+              if (signal?.aborted) throw Signal.aborted(signal)
+            })
+            .finally(() => {
+              const count = (waiters.get(name) ?? 1) - 1
+              if (count > 0) waiters.set(name, count)
+              else waiters.delete(name)
+            })
         }
         if (signal?.aborted) throw Signal.aborted(signal)
         // The transaction that held the registration registered the access key, so the fill
@@ -1776,6 +1856,17 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               // that one lands, Viem fills it again without the authorization.
               const { nonceKey } = (signed ?? {}) as { nonceKey?: unknown }
               const holding = {
+                // The fill waits for the hold, not for the reads, and `confirm` catches each failed
+                // read, so its promise needs no await.
+                confirm: () =>
+                  void confirm(carried!, {
+                    interval: parameters.pollingInterval ?? 500,
+                    read: (hash) =>
+                      instance.request({
+                        method: 'eth_getTransactionReceipt',
+                        params: [hash],
+                      }),
+                  }),
                 independent:
                   !!carried &&
                   typeof nonceKey === 'string' &&
@@ -1917,17 +2008,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   landing.delete(landing.keys().next().value!)
                 landing.set(result.toLowerCase(), registration)
               }
-              const landed =
+              if (
                 args.method === 'eth_getTransactionReceipt' &&
-                typeof signed === 'string' &&
-                result
-                  ? landing.get(signed.toLowerCase())
-                  : undefined
-              if (landed) {
-                landing.delete((signed as string).toLowerCase())
-                if (included(result)) mark(landed)
-                else fail(landed)
-              }
+                typeof signed === 'string'
+              )
+                land(signed, result)
               return result
             },
           } as ReturnType<Transport>
