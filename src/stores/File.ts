@@ -446,7 +446,9 @@ async function locked<value>(
 ): Promise<value> {
   const { Fs } = node()
   const lock = `${target}.lock`
-  const started = Date.now()
+  // The wait times out per holder, so a wait behind several live holders lasts until its turn.
+  let started = Date.now()
+  let holder: string | undefined
   const self = await owner()
 
   while (true) {
@@ -515,23 +517,32 @@ async function locked<value>(
 
     // One handle reads the lock's age and its token, so both belong to one file, also when another
     // process replaces the lock between the two reads.
-    const stale = await (async () => {
+    const current = await (async () => {
       const handle = await Fs.open(lock, 'r').catch(() => undefined)
       if (!handle) return undefined
       try {
         const stat = await handle.stat()
         const token = await handle.readFile('utf8')
-        if (Date.now() - stat.mtimeMs > staleLock) return token
-        return ended(token, { machine: self?.machine }) ? token : undefined
+        return {
+          // The lock of an ended process goes at once, as a stale lock does.
+          stale:
+            Date.now() - stat.mtimeMs > staleLock ||
+            ended(token, { machine: self?.machine }),
+          token,
+        }
       } catch {
         return undefined
       } finally {
         await handle.close()
       }
     })()
-    if (stale !== undefined) {
-      await takeOver(lock, { token: stale })
+    if (current?.stale) {
+      await takeOver(lock, { token: current.token })
       continue
+    }
+    if (current && current.token !== holder) {
+      holder = current.token
+      started = Date.now()
     }
     // A renewed lock goes stale at most `staleLock` after its `lease`, so its waiter waits longer.
     if (Date.now() - started > (options.renew ? lease : 0) + 2 * staleLock)
