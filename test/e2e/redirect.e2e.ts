@@ -1565,6 +1565,59 @@ test.describe('redirect', () => {
     })
   })
 
+  test('throws expiry_passed at the return of a redirect whose access key expired before the code exchange', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    // Tempo ID refuses an expiry that passed, so the expiry leaves time for a slow sign-in.
+    await page.goto(`${url}?expiry=15s`)
+    // The expiry, in seconds, of the key authorization that the authorization request sends, in its
+    // URL or its pushed form.
+    let expiry: number | undefined
+    page.on('request', (request) => {
+      if (!request.url().startsWith(`${TempoId.url}/oauth2/`)) return
+      const value =
+        new URL(request.url()).searchParams.get('key_authorization') ??
+        new URLSearchParams(request.postData() ?? '').get('key_authorization')
+      if (value)
+        expiry = (
+          JSON.parse(Buffer.from(value, 'base64url').toString()) as {
+            expiry: number
+          }
+        ).expiry
+    })
+    // The exchange reaches Tempo ID only after the expiry, as from a connection that returns late.
+    await page.route(`${TempoId.url}/oauth2/token`, async (route) => {
+      await expect
+        .poll(() => Date.now() - (expiry ?? Number.POSITIVE_INFINITY) * 1000, {
+          timeout: 20_000,
+        })
+        .toBeGreaterThan(1_000)
+      await route.continue()
+    })
+    await Playwright.start(page, { name: 'Sign in' })
+
+    await test.step('signs in, and returns with a code', async () => {
+      await page.waitForURL(`${TempoId.url}/**`)
+      await Playwright.signIn(page, { code, email })
+      await page.waitForURL(url)
+      await capture('returned')
+    })
+
+    await test.step('names the expiry of the access key', async () => {
+      await expect(page.locator('#failure')).toBeVisible({ timeout: 20_000 })
+      expect(await Playwright.failure(page)).toMatchObject({
+        code: 'invalid_grant',
+        reason: 'expiry_passed',
+        status: 400,
+      })
+      expect(page.url()).toBe(url)
+      await capture('expired')
+    })
+  })
+
   test('throws the reason of a challenge and of a resource that Tempo ID refuses', async ({
     capture,
     page,

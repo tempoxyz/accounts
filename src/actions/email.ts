@@ -137,6 +137,7 @@ export async function signIn<
     const headers = await Headless.redemption(auth)
     // The code stays valid for a sign-in that a change superseded before the request.
     proceed()
+    options.onSend?.()
     // Tempo ID issues the tokens during the request, so their lifetime counts from its start.
     const sentAt = Date.now()
     // The sign-in authorizes in the same request, after the code signed the user in. `accessKey`
@@ -395,6 +396,11 @@ export declare namespace signIn {
      * without the chain, so a sign-in that then fails, such as for a wrong code, reports it too.
      */
     onChainUnlisted?: (() => void) | undefined
+    /**
+     * Runs right before each request that carries the code. Only that request can start a Tempo ID
+     * session, so a sign-in that fails without a call has none to end.
+     */
+    onSend?: (() => void) | undefined
     /**
      * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
      * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the

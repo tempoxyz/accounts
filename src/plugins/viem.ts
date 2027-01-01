@@ -858,7 +858,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 account?.source !== 'accessKey' ||
                 typeof account.address !== 'string' ||
                 nonce !== undefined ||
-                nonceKey !== undefined ||
+                // Viem and the node fill an explicit nonce key of 0 with the protocol nonce too.
+                (nonceKey !== undefined && nonceKey !== 0n) ||
                 !parameters?.includes('nonce')
               )
                 return fn(prepared, args)
@@ -4828,14 +4829,22 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       const members = {}
       for (const key of Object.keys(sample)) {
         if (internal.has(key) || shadowed.has(key)) continue
-        const value = deferred(sample[key as keyof viem.Client], {
-          path: [key],
-          resolve: () => namespace,
-        })
+        // Each instance has hundreds of actions, and a server can create an instance for each
+        // request, so the first read of a member builds it.
+        let member: { value: unknown } | undefined
         Object.defineProperty(members, key, {
           enumerable: true,
-          // The read builds the default client, so a chain that it cannot build throws at the read.
-          get: () => (namespace[key as keyof viem.Client], value),
+          get: () => {
+            // The read builds the default client, so a chain that it cannot build throws at the read.
+            void namespace[key as keyof viem.Client]
+            member ??= {
+              value: deferred(sample[key as keyof viem.Client], {
+                path: [key],
+                resolve: () => namespace,
+              }),
+            }
+            return member.value
+          },
         })
       }
       return members as viem.Actions
@@ -5814,8 +5823,25 @@ function claimLock(store: Store | undefined): Store['lock'] {
   if (!store?.private || store.local || !store.lock) return web?.lock
   if (!web) return (key, fn, options) => store.lock!(key, fn, options)
   // Every instance takes the Web Lock before the store's lock, so no two hold one each and wait.
-  return (key, fn, options) =>
-    web.lock(key, () => store.lock!(key, fn, options), options)
+  return async (key, fn, options) => {
+    let entered = false
+    try {
+      return await web.lock(
+        key,
+        () => {
+          entered = true
+          return store.lock!(key, fn, options)
+        },
+        options,
+      )
+    } catch (error) {
+      // The holder's time of the Web Lock counts its wait for another process, so a wait for the Web
+      // Lock can end while the holder still waits for the store's lock. The instance then takes the
+      // store's lock alone, which orders it after that holder too.
+      if (entered || options?.signal?.aborted) throw error
+      return await store.lock!(key, fn, options)
+    }
+  }
 }
 
 /** Returns the store key of the registration of the access key of `key` on its chain. */

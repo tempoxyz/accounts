@@ -414,6 +414,13 @@ export async function clientAuthentication(
 }
 
 /**
+ * Milliseconds that a read of the Tempo Account waits for its response and body, so a stalled read
+ * settles, and wagmi's `connect` and `reconnect` leave their pending states. The next call reads the
+ * account again. The deadline is as long as {@link exchangeTimeout}, so a slow answer still arrives.
+ */
+export const accountTimeout = 25_000
+
+/**
  * Milliseconds that each `POST /v1/authorize`, and each request of a passkey sign-in or
  * registration, waits for its response and body. A stalled authorization thus settles, and a page
  * that renews its session leaves `pending` or `reauthorizing`. The request can issue tokens, so the
@@ -1146,6 +1153,22 @@ export declare namespace sameHost {
 /** Returns whether the access token `token` is a DPoP token, whose `cnf` names a key. */
 export function bound(token: string) {
   return jkt(token) !== undefined
+}
+
+/**
+ * Returns when Tempo ID issued the access token `token`, its `iat` in seconds, or `undefined` for a
+ * token without it.
+ */
+export function issuedAt(token: string) {
+  try {
+    const payload = token.split('.')[1] ?? ''
+    if (!segment.test(payload)) return undefined
+    const claims = JSON.parse(Base64.toString(payload)) as { iat?: unknown }
+    return typeof claims.iat === 'number' ? claims.iat : undefined
+  } catch {
+    // A token that does not decode names no time.
+    return undefined
+  }
 }
 
 /**
