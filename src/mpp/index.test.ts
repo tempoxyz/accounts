@@ -5260,10 +5260,24 @@ describe('mpp', () => {
           limits: [limit(ousd), limit(pathUsd)],
           offers: [{ amount: '5', currency: pathUsd }, { currency: ousd }],
         }),
+        // An offer that can swap spends a token that the payer does not know. Only a charge can.
+        machine: await offered(kind === 'session' ? 'fetch' : kind, {
+          limits: [limit(ousd)],
+          offers: [
+            { currency: pathUsd },
+            { currency: ousd, machineTokenEnabled: true },
+          ],
+        }),
         // No limit covers an offer, so the endpoint's order stays.
         none: await offered(kind, {
           limits: [limit('0x20c000000000000000000000f37de3740adec032')],
           offers: [{ currency: pathUsd }, { currency: ousd }],
+        }),
+        // The owner raised the limit of the first offer's token on the chain since the sign-in.
+        raised: await offered(kind, {
+          limits: [limit(ousd)],
+          offers: [{ currency: pathUsd }, { currency: ousd }],
+          raised: true,
         }),
         second: await offered(kind, {
           limits: [limit(ousd)],
@@ -5277,12 +5291,47 @@ describe('mpp', () => {
           "both": "pathUSD",
           "costlier": "pathUSD",
           "exceeded": "OUSD",
+          "machine": "pathUSD",
           "none": "pathUSD",
+          "raised": "pathUSD",
           "second": "OUSD",
         }
       `)
     },
   )
+
+  test('pays the first offer that a replacement access key covers, once another process saved it with other limits', async () => {
+    const ousd = '0x20c0000000000000000000006a37da5c996874be'
+    const pathUsd = '0x20c0000000000000000000000000000000000000'
+    const owner = Secp256k1.randomPrivateKey()
+    const held = (token: Address.Address) =>
+      session({ expiry: 86_400, limits: [{ limit: 1_000_000n, token }], owner })
+
+    const token = await offered('fetch', {
+      offers: [{ currency: pathUsd }, { currency: ousd }],
+      // A later sign-in receives later tokens, which the read of the store adopts.
+      replacement: Session.from({
+        ...held(pathUsd),
+        expiresAt: Date.now() + 7_200_000,
+      }),
+      stored: held(ousd),
+    })
+
+    expect(token).toMatchInlineSnapshot(`"pathUSD"`)
+  })
+
+  test("keeps the endpoint's order for a manager whose own autoSwap can swap into the first offer", async () => {
+    const ousd = '0x20c0000000000000000000006a37da5c996874be'
+    const pathUsd = '0x20c0000000000000000000000000000000000000'
+
+    const token = await offered('session', {
+      autoSwap: true,
+      limits: [{ limit: 1_000_000n, token: ousd }],
+      offers: [{ currency: pathUsd }, { currency: ousd }],
+    })
+
+    expect(token).toMatchInlineSnapshot(`"pathUSD"`)
+  })
 
   test('rejects an MCP tool call with the error of the client, whose cause carries a charge on another chain', async () => {
     const failure = new Error('The adapter failed.', {
@@ -11391,84 +11440,144 @@ function offer(chainId?: number) {
 }
 
 /**
- * Returns the symbol of the token that the first fill of a payment of an endpoint with
- * `options.offers` spends. The node refuses each request, so the payment ends at its fill.
+ * Returns the symbol of the token of the offer that a payer selects of an endpoint with
+ * `options.offers`: the token that its first fill spends, or that its `mpp.LimitError` names. The node
+ * refuses each fill, so the payment ends there.
  */
 async function offered(
   kind: 'fetch' | 'mcp' | 'session',
   options: {
-    /** The token limits of the access key. */
-    limits: KeyAuthorization.KeyAuthorization['limits']
+    /** The session manager's own `autoSwap`. */
+    autoSwap?: boolean | undefined
+    /** The token limits of a fixed session's access key. Absent with `stored`. */
+    limits?: KeyAuthorization.KeyAuthorization['limits']
     /** The endpoint's offers, each of 0.01 by default. */
     offers: readonly {
       amount?: string | undefined
       currency: Address.Address
+      machineTokenEnabled?: boolean | undefined
     }[]
     /** The app's order of the offers. Absent, the payer orders them. */
     orderChallenges?: mpp.OrderChallenges | undefined
+    /** Whether the chain holds the access key with a limit of 5 for each token. */
+    raised?: boolean | undefined
+    /** The session that another process saves while the request waits for its challenge. */
+    replacement?: Session.Any | undefined
+    /** The instance's stored session, which pays in place of a fixed one. */
+    stored?: Session.Any | undefined
   },
 ) {
-  const { limits, offers, orderChallenges } = options
-  const challenges = offers.map(({ amount = '0.01', currency }) => {
-    const request = {
-      amount,
-      chainId: 42431,
-      currency,
-      decimals: 6,
-      recipient: '0x00000000000000000000000000000000000000aa',
-    } as const
-    if (kind === 'session')
-      return Challenge.fromMethod(Methods.session, {
+  const { offers, orderChallenges, raised = false, replacement } = options
+  const challenges = offers.map(
+    ({ amount = '0.01', currency, machineTokenEnabled }) => {
+      const request = {
+        amount,
+        chainId: 42431,
+        currency,
+        decimals: 6,
+        recipient: '0x00000000000000000000000000000000000000aa',
+      } as const
+      if (kind === 'session')
+        return Challenge.fromMethod(Methods.session, {
+          id: currency,
+          realm: 'mpp.test',
+          request: {
+            ...request,
+            sessionProtocol: 'v2',
+            suggestedDeposit: '0.05',
+            unitType: 'request',
+          },
+        })
+      return Challenge.fromMethod(Methods.charge, {
         id: currency,
         realm: 'mpp.test',
         request: {
           ...request,
-          sessionProtocol: 'v2',
-          suggestedDeposit: '0.05',
-          unitType: 'request',
+          ...(machineTokenEnabled ? { machineTokenEnabled } : {}),
         },
       })
-    return Challenge.fromMethod(Methods.charge, {
-      id: currency,
-      realm: 'mpp.test',
-      request,
-    })
-  })
-  // The calls of each fill, whose target or arguments name the token that it spends.
+    },
+  )
+  // The calls of each fill, whose target or arguments name the token that it spends, and the token of
+  // each balance read.
   const fills: string[] = []
   const transport = custom(
     {
-      request(request: { method: string; params?: unknown }) {
+      // oxlint-disable-next-line typescript/require-await
+      async request(request: { method: string; params?: unknown }) {
         if (request.method === 'eth_fillTransaction')
           fills.push(
             JSON.stringify(
               (request.params as [{ calls: unknown }])[0].calls,
             ).toLowerCase(),
           )
-        return Promise.reject(
-          new Error(`The node does not answer ${request.method}.`),
-        )
+        if (request.method !== 'eth_call')
+          throw new Error(`The node does not answer ${request.method}.`)
+        const [call] = request.params as [
+          { data: Hex.Hex; to: Address.Address },
+        ]
+        // A swap first reads the balance of the token that it buys. The node answers no such read.
+        if (!Address.isEqual(call.to, Addresses.accountKeychain)) {
+          fills.push(call.to.toLowerCase())
+          throw new Error('The node answers no balance read.')
+        }
+        const { args, functionName } = decodeFunctionData({
+          abi: Abis.accountKeychain,
+          data: call.data,
+        })
+        if (functionName === 'getKey')
+          return encodeFunctionResult({
+            abi: Abis.accountKeychain,
+            functionName,
+            result: {
+              enforceLimits: raised,
+              expiry: 0n,
+              isRevoked: false,
+              keyId: raised ? args[1] : zeroAddress,
+              signatureType: 0,
+            },
+          })
+        return encodeFunctionResult({
+          abi: Abis.accountKeychain,
+          functionName: 'getRemainingLimitWithPeriod',
+          result: [raised ? 5_000_000n : 0n, 0n],
+        })
       },
     },
     { retryCount: 0 },
   )
-  const payer = instance({
-    fetch: () =>
-      Promise.resolve(
-        new Response(null, {
-          headers: {
-            'WWW-Authenticate': challenges.map(Challenge.serialize).join(', '),
-          },
-          status: 402,
-        }),
-      ),
+  // Processes share the store, without messages between them.
+  const store = Store.from({ ...Store.memory(), local: false })
+  if (options.stored)
+    await store.setItem(name, {
+      state: { session: options.stored },
+      version: 0,
+    })
+  const accounts = instance({
+    fetch: async () => {
+      if (replacement)
+        await store.setItem(name, {
+          state: { session: replacement },
+          version: 0,
+        })
+      return new Response(null, {
+        headers: {
+          'WWW-Authenticate': challenges.map(Challenge.serialize).join(', '),
+        },
+        status: 402,
+      })
+    },
+    store,
     transport,
-  }).mpp({
+  })
+  const payer = accounts.mpp({
     ...(orderChallenges ? { orderChallenges } : {}),
-    session: session({ expiry: 86_400, limits }),
+    ...(options.stored
+      ? {}
+      : { session: session({ expiry: 86_400, limits: options.limits }) }),
   })
 
-  await (() => {
+  const error = await (() => {
     if (kind === 'mcp')
       return payer
         .mcp({
@@ -11483,15 +11592,16 @@ async function offered(
         .callTool({ arguments: {}, name: 'fortune' })
     if (kind === 'session')
       return payer
-        .session()
+        .session(options.autoSwap ? { autoSwap: true } : undefined)
         .fetch(
           'https://mpp.test/paid',
           (orderChallenges ? { orderChallenges } : {}) as RequestInit,
         )
     return payer.fetch('https://mpp.test/paid')
-  })().catch(() => undefined)
+  })().catch((error: unknown) => error)
 
-  const [fill = ''] = fills
+  const [fill = error instanceof LimitError ? error.token.toLowerCase() : ''] =
+    fills
   if (fill.includes('20c0000000000000000000006a37da5c996874be')) return 'OUSD'
   if (fill.includes('20c0000000000000000000000000000000000000'))
     return 'pathUSD'

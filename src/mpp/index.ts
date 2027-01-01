@@ -2345,9 +2345,9 @@ export declare namespace mpp {
      * `challenge.intent` is `subscription`. It returns the candidates in preference order, and the
      * payer pays the first. An empty array pays none. A call's override reads the paying account
      * from its own `session`, such as to sort the offers by the account's balances. Defaults to the
-     * endpoint's order. If the access key's signed limits refuse the first offer, the default pays
-     * the first offer of the same intent that they cover at no higher amount, such as a charge in
-     * another stablecoin.
+     * endpoint's order. If the access key's limits refuse the first charge or session, the default
+     * pays the first one that they cover at no higher amount, such as a charge in another stablecoin.
+     * Where Tempo ID's payment page pays a charge outside the limits, the endpoint's order stays.
      */
     orderChallenges?: OrderChallenges | undefined
     /**
@@ -2734,7 +2734,7 @@ export declare namespace mpp {
      *
      * The manager pays only on the payer's chain. `allowedChainIds` may narrow that policy;
      * it must include the payer's chain. HTTP and SSE select a matching-chain offer. If the access
-     * key's signed limits refuse the first one, they select the first one that the limits cover at no
+     * key's limits refuse the first one, they select the first one that the limits cover at no
      * higher amount. A session offer without a chain uses the payer chain. `close()` preserves
      * dependency errors, including a plain `Error` for a replacement challenge on another chain.
      *
@@ -3415,6 +3415,13 @@ function create(options: {
   // Only an uncached payer can replace its signer, and only before its first credential.
   let keyed = account?.source === 'accessKey' ? account : undefined
   let { fees, limits } = options
+  // The offers outside the signed limits that the chain's limits cover, as `payable` read them.
+  const confirmed = new WeakSet<Challenge.Challenge>()
+  // The currencies of the first offers that the chain's limits refused, so a session manager, whose
+  // access key never changes, reads the chain once, and keeps the currency of its channel.
+  const outside = new Set<string>()
+  // Whether the payer sent a credential, after which no replacement access key signs.
+  let credited = false
   // The request's signal of each account that `signer` returns, which mppx passes to
   // `resolveAccount` as its `account`.
   const signals = new WeakMap<object, AbortSignal>()
@@ -3460,36 +3467,100 @@ function create(options: {
   }
 
   /**
-   * Returns `candidates` in the endpoint's order, except for a first offer that the access key's signed
-   * limits refuse: the first offer of the same intent that they cover, at no higher amount, then goes
-   * first. So an access key with a limit of one stablecoin pays an endpoint that lists another one
-   * first. An offer that can swap spends a token that the payer does not know, so it keeps its place.
+   * Returns the first offer of `candidates` that the access key's signed limits cover, once they refuse
+   * the first one: an offer of the same intent, at no higher amount. Returns `undefined` without one.
+   * A swap spends a token that the payer does not know, so the limits decide no offer that can swap. The
+   * Tempo Account signs a subscription, so they decide none either.
    */
-  function payable<const candidate extends { challenge: Challenge.Challenge }>(
-    candidates: readonly candidate[],
-  ): readonly candidate[] {
+  function alternative<
+    const candidate extends { challenge: Challenge.Challenge },
+  >(candidates: readonly candidate[], options: payable.Options = {}) {
     const first = candidates[0]?.challenge
-    if (!first || swaps(first) || covers(first) !== false) return candidates
-    const next = candidates.find(
+    if (!first || first.intent === 'subscription') return undefined
+    if (swaps(first, options) || covers(first) !== false) return undefined
+    return candidates.find(
       ({ challenge }) =>
         challenge.intent === first.intent &&
+        !swaps(challenge, options) &&
         covers(challenge) === true &&
         BigInt(String(challenge.request.amount)) <=
           BigInt(String(first.request.amount)),
     )
-    if (!next) return candidates
+  }
+
+  /**
+   * Returns `candidates` in the endpoint's order, with the offer of {@link alternative} in front once the
+   * chain's limits refuse the first one too. So an access key with a limit of one stablecoin pays an
+   * endpoint that lists another one first. Only such a response reads the chain. Where Tempo ID's
+   * payment page pays what the access key cannot, the order stays.
+   */
+  async function payable<
+    const candidate extends { challenge: Challenge.Challenge },
+  >(
+    candidates: readonly candidate[],
+    options: payable.Options = {},
+  ): Promise<readonly candidate[]> {
+    if (pay || !alternative(candidates, options)) return candidates
+    // Another instance on the store can have replaced the access key since the request started, and the
+    // replacement can cover the first offer. A session manager keeps its own access key.
+    const replacement = options.pinned
+      ? undefined
+      : await verify?.({ select: !credited })
+    if (replacement) ({ fees, keyed, limits } = replacement)
+    const next = alternative(candidates, options)
+    const first = candidates[0]?.challenge
+    if (!next || !first) return candidates
+
+    const currency = String(first.request.currency).toLowerCase()
+    if (!options.pinned || !outside.has(currency))
+      try {
+        await confirm(first)
+        confirmed.add(first)
+        return candidates
+      } catch (error) {
+        if (!(error instanceof LimitError)) throw error
+        outside.add(currency)
+      }
     return [next, ...candidates.filter((candidate) => candidate !== next)]
   }
 
   /**
-   * Returns whether a charge can spend another token than its currency, such as through `autoSwap` or
+   * Throws {@link LimitError} for an offer outside the access key's signed limits, once a read of the
+   * chain confirms it, as `assertLimit` describes.
+   */
+  async function confirm(challenge: Challenge.Challenge) {
+    if (!keyed) return
+    const token = TempoAddress.resolve(
+      String(challenge.request.currency) as TempoAddress.Address,
+    )
+    const fee = fees.find((entry) => Address.isEqual(entry.token, token))
+    const entry = fee
+      ? undefined
+      : limits?.find((entry) => Address.isEqual(entry.token, token))
+    await assertLimit({
+      account: keyed,
+      amount: BigInt(String(challenge.request.amount ?? 0)),
+      client: getClient({ chainId }),
+      fee: fee ? BigInt(fee.limit) : undefined,
+      limit: entry ? BigInt(entry.limit) : undefined,
+      token,
+    })
+  }
+
+  /**
+   * Returns whether an offer can spend another token than its currency, such as through `autoSwap` or
    * the endpoint's machine-token route.
    */
-  function swaps(challenge: Challenge.Challenge) {
+  function swaps(
+    challenge: Challenge.Challenge,
+    options: payable.Options = {},
+  ) {
     const details = challenge.request.methodDetails as
       | { machineTokenEnabled?: boolean | undefined }
       | undefined
-    return !!autoSwap || details?.machineTokenEnabled === true
+    return (
+      !!(options.autoSwap ?? autoSwap) || details?.machineTokenEnabled === true
+    )
   }
 
   /**
@@ -3543,18 +3614,6 @@ function create(options: {
     // nothing, so any token's proof passes, and a charge within the signed limits reads nothing.
     // A swap, such as through `autoSwap` or the endpoint's machine-token route, spends another
     // token than the currency, whose limit the payer does not know, so the chain decides.
-    const amount = BigInt(String(challenge.request.amount ?? 0))
-    // The method's schema accepts any currency string, in either address format. A currency that
-    // is no address leaves the charge to mppx, which refuses it.
-    const token = (() => {
-      try {
-        return TempoAddress.resolve(
-          String(challenge.request.currency) as TempoAddress.Address,
-        )
-      } catch {
-        return undefined
-      }
-    })()
     // The payment page sends one transfer, which pays a charge in `push` mode.
     const transfer = pay
       ? Charge.transfer(challenge, {
@@ -3577,37 +3636,24 @@ function create(options: {
       if (!remote) throw new Accounts.AccessKeyRequiredError()
       return await remote()
     }
+    // The method's schema accepts any currency string, in either address format. `covers` leaves a
+    // currency that is no address to mppx, which refuses it.
     if (
-      keyed &&
-      limits &&
-      token &&
       challenge.intent === 'charge' &&
-      amount > 0n &&
-      !swaps(challenge)
-    ) {
-      const fee = fees.find((entry) => Address.isEqual(entry.token, token))
-      const entry = fee
-        ? undefined
-        : limits.find((entry) => Address.isEqual(entry.token, token))
-      if (!entry || amount > BigInt(entry.limit))
-        try {
-          await assertLimit({
-            account: keyed,
-            amount,
-            client: getClient({ chainId }),
-            fee: fee ? BigInt(fee.limit) : undefined,
-            limit: entry ? BigInt(entry.limit) : undefined,
-            token,
-          })
-        } catch (error) {
-          // The access key cannot pay the charge, so the payment page pays it from the account.
-          const uncovered =
-            error instanceof LimitError ||
-            error instanceof Accounts.AccessKeyRequiredError
-          if (!uncovered || !remote) throw error
-          return await remote()
-        }
-    }
+      !swaps(challenge) &&
+      covers(challenge) === false &&
+      !confirmed.has(challenge)
+    )
+      try {
+        await confirm(challenge)
+      } catch (error) {
+        // The access key cannot pay the charge, so the payment page pays it from the account.
+        const uncovered =
+          error instanceof LimitError ||
+          error instanceof Accounts.AccessKeyRequiredError
+        if (!uncovered || !remote) throw error
+        return await remote()
+      }
     // mppx checks the expiry only before `challenge.received`, and the turn of an earlier charge
     // can outlast the challenge, so the access key signs no charge of an expired challenge.
     if (challenge.expires) Expires.assert(challenge.expires, challenge.id)
@@ -3809,7 +3855,7 @@ function create(options: {
       })
       return request.credential
     },
-    orderChallenges: orderChallenges ?? payable,
+    orderChallenges: orderChallenges ?? ((candidates) => payable(candidates)),
     // The payer pays only through its own `fetch`, so the app's other requests stay unchanged.
     polyfill: false,
     // The turn of each request keeps the offers of its 402 response, so a request whose every
@@ -3888,6 +3934,7 @@ function create(options: {
     init?.[credentialCreated]?.()
     const call = init?.[turnOf]
     if (!call) return
+    credited = true
     call.credential = payload.credential
     call.credentials = (call.credentials ?? 0) + 1
     call.sent = true
@@ -4538,15 +4585,16 @@ function create(options: {
                     },
                   })
                   credentials++
+                  credited = true
                   return credential
                 },
               })),
               // A tool offers only charges, which the payer's order takes as for `fetch`, so an empty
               // order pays nothing.
               orderChallenges: async (candidates) =>
-                (await (orderChallenges ?? payable)(
-                  candidates,
-                )) as typeof candidates,
+                (await (orderChallenges
+                  ? orderChallenges(candidates)
+                  : payable(candidates))) as typeof candidates,
             },
           )
           const send = () =>
@@ -4706,7 +4754,10 @@ function create(options: {
         return async (candidates) => {
           const ordered = select
             ? await order(await select(candidates))
-            : payable(await order(candidates))
+            : await payable(await order(candidates), {
+                autoSwap: parameters.autoSwap,
+                pinned: true,
+              })
           // mppx orders the offers of each challenge before it opens a channel or signs a voucher.
           // The chain's policy and an empty list throw their own errors first.
           if (ordered.length > 0) assertRepeatable(init?.body)
@@ -4828,6 +4879,15 @@ function create(options: {
     },
   }
   return created
+}
+
+declare namespace payable {
+  type Options = {
+    /** The `autoSwap` of a session manager. Defaults to the payer's. */
+    autoSwap?: mpp.AutoSwap | undefined
+    /** Whether the access key never changes, as a session manager's. Defaults to `false`. */
+    pinned?: boolean | undefined
+  }
 }
 
 /** The latest answer of an MCP tool, with the offers that mppx reads from it. */
