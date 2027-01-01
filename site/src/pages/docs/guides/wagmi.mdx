@@ -375,7 +375,7 @@ export const config = createConfig({
 
 ### Sign in by redirect
 
-The <SourceLink name="redirect" path="src/plugins/redirect.ts">`redirect`</SourceLink> plugin signs in on Tempo ID's page, and wagmi reconnects on the page that the browser returns to. If Tempo ID refuses the return, wagmi stays disconnected, and the connector emits the refusal once as wagmi's `error`. A reconnect that fails to read the Tempo Account of a session without an access key emits its failure there too.
+The <SourceLink name="redirect" path="src/plugins/redirect.ts">`redirect`</SourceLink> plugin signs in on Tempo ID's page, and wagmi reconnects on the page that the browser returns to. If Tempo ID refuses the return, wagmi stays disconnected, and the connector emits the refusal once as wagmi's `error`.
 
 ```ts [tempo.config.ts]
 import { Accounts } from 'accounts'

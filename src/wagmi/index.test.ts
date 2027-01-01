@@ -4041,6 +4041,61 @@ describe('tempoId', () => {
     }
   })
 
+  test('ends an account read without a response after 25 seconds at `connect`, whose next call reads the account again, on a local chain', async () => {
+    const requests: string[] = []
+    // The first read receives no response, as on a stalled network.
+    const server = await serve((request, response) => {
+      recordRequest(requests, request)
+      if (requests.length > 1) writeTempoAccount(response)
+    })
+    onTestFinished(server.close)
+    const store = Store.memory()
+    await saveSession(store, { url: server.url })
+    const config = createConfig({
+      chains: [tempoLocalnet],
+      connectors: [
+        tempoId({
+          clientId: 'client_1',
+          store,
+          url: server.url,
+        }),
+      ],
+      transports: { [tempoLocalnet.id]: http() },
+    })
+    const connector = config.connectors[0]!
+
+    const stalled = await Promise.race([
+      connect(config, { connector }).catch(
+        (error: Accounts.RequestError) => error,
+      ),
+      new Promise((resolve) => setTimeout(() => resolve('pending'), 30_000)),
+    ])
+    const status = getConnection(config).status
+    const retried = await Promise.race([
+      connect(config, { connector }).then((result) => result.accounts),
+      new Promise((resolve) => setTimeout(() => resolve('pending'), 1_000)),
+    ])
+
+    expect({
+      code: stalled instanceof Accounts.RequestError ? stalled.code : stalled,
+      requests: requests.length,
+      retried,
+      status,
+      statusCode:
+        stalled instanceof Accounts.RequestError ? stalled.status : undefined,
+    }).toMatchInlineSnapshot(`
+      {
+        "code": "server_error",
+        "requests": 2,
+        "retried": [
+          "0x000000000000000000000000000000000000dEaD",
+        ],
+        "status": "disconnected",
+        "statusCode": 0,
+      }
+    `)
+  }, 40_000)
+
   test('throws the refusal of a session that a refresh after a refused Tempo Account read issued in another instance on the store, on a local chain', async () => {
     const requests: string[] = []
     const server = await serve((request, response) => {
@@ -4819,19 +4874,33 @@ describe('tempoId', () => {
   test('emits the failure of the Tempo Account read at `reconnect` as the `error` of the connector, and connects at the next `reconnect`, on a local chain', async () => {
     const run = async (
       refuse: (response: Http.ServerResponse) => void,
-      options: { signOut?: boolean | undefined } = {},
+      options: {
+        reject?: boolean | undefined
+        signOut?: boolean | undefined
+      } = {},
     ) => {
       let answered = false
+      let rejecting = false
       const server = await serve(async (request, response) => {
         if (request.url?.startsWith('/oauth2/revoke')) return response.end()
         if (answered) return writeTempoAccount(response)
         answered = true
         // A sign-out during the read ends it, which is no failure of the read.
         if (options.signOut) await instance.signOut()
+        // The store rejects the save of the account with a value that is no `Error`.
+        rejecting = !!options.reject
         refuse(response)
       })
       onTestFinished(server.close)
-      const store = Store.memory()
+      const memory = Store.memory()
+      const store = Store.from({
+        ...memory,
+        setItem: (key, value) => {
+          if (!rejecting) return memory.setItem(key, value)
+          rejecting = false
+          return Promise.reject('refused')
+        },
+      })
       await saveSession(store, { url: server.url })
       const config = createConfig({
         chains: [tempoLocalnet],
@@ -4851,7 +4920,9 @@ describe('tempoId', () => {
         errors.push(
           error instanceof Accounts.RequestError
             ? [error.name, error.reason, error.status]
-            : error.name,
+            : error.cause === 'refused'
+              ? [error.name, error.message]
+              : error.name,
         )
       })
 
@@ -4861,16 +4932,22 @@ describe('tempoId', () => {
       return { errors, statuses: [first, getConnection(config).status] }
     }
 
-    const [none, refused, signedOut] = await Promise.all([
-      run((response) => writeJson(response, 200, { tempo: [] })),
-      run((response) =>
-        writeJson(response, 503, {
-          error: 'server_error',
-          reason: 'upstream_unavailable',
-        }),
-      ),
-      run(writeTempoAccount, { signOut: true }),
-    ])
+    const empty = (response: Http.ServerResponse) =>
+      writeJson(response, 200, { tempo: [] })
+    const unavailable = (response: Http.ServerResponse) =>
+      writeJson(response, 503, {
+        error: 'server_error',
+        reason: 'upstream_unavailable',
+      })
+    const [none, refused, signedOut, signedOutEmpty, signedOutRefused, value] =
+      await Promise.all([
+        run(empty),
+        run(unavailable),
+        run(writeTempoAccount, { signOut: true }),
+        run(empty, { signOut: true }),
+        run(unavailable, { signOut: true }),
+        run(writeTempoAccount, { reject: true }),
+      ])
 
     expect(none).toMatchInlineSnapshot(`
       {
@@ -4904,6 +4981,38 @@ describe('tempoId', () => {
         "statuses": [
           "disconnected",
           "disconnected",
+        ],
+      }
+    `)
+    expect(signedOutEmpty).toMatchInlineSnapshot(`
+      {
+        "errors": [],
+        "statuses": [
+          "disconnected",
+          "disconnected",
+        ],
+      }
+    `)
+    expect(signedOutRefused).toMatchInlineSnapshot(`
+      {
+        "errors": [],
+        "statuses": [
+          "disconnected",
+          "disconnected",
+        ],
+      }
+    `)
+    expect(value).toMatchInlineSnapshot(`
+      {
+        "errors": [
+          [
+            "Error",
+            "The read of the Tempo Account failed.",
+          ],
+        ],
+        "statuses": [
+          "disconnected",
+          "connected",
         ],
       }
     `)
