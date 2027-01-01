@@ -367,7 +367,7 @@ export function email(options: email.Options = {}) {
          *   during a sign-out without `everywhere` of the instance follows it. One that starts before a
          *   sign-out with `everywhere` empties the session sends no request, so the code stays valid.
          *   A superseded call shows no further passkey prompt, and creates no passkey. If it sent no
-         *   request with the code, the code stays valid.
+         *   request with the code, the code stays valid, and the call sends no logout.
          * @throws {Error} Without client authentication, with the store's error, when the store's
          *   read fails. The call throws before any request, since the session's save would fail
          *   too, so the code stays valid. A stored chain selection that throws
@@ -441,6 +441,9 @@ export function email(options: email.Options = {}) {
           const getFn = options.getFn ?? config.getFn
           const createFn = options.createFn ?? config.createFn
 
+          // Only the request that carries the code starts a Tempo ID session, so a sign-in that fails
+          // before it has none for a logout to end.
+          let unsent = true
           const { result, saved } = await (async () => {
             if (backend) {
               // Only a backend calls these routes, so a page's bundle loads them on demand.
@@ -485,6 +488,9 @@ export function email(options: email.Options = {}) {
                 } catch {}
                 saved = saveUnlisted().catch(() => undefined)
               },
+              onSend() {
+                unsent = false
+              },
               organization: parameters.organization,
               registration: parameters.registration,
               superseded: change.overtaken,
@@ -493,9 +499,12 @@ export function email(options: email.Options = {}) {
             preload()
             // The save of the session's account needs its module. The module loads before the request
             // spends the code, so a failed load leaves the code valid, and the save waits for none.
+            // A chain that Tempo ID refused as unlisted returns no account, so it needs no module.
             const [EmailActions] = await Promise.all([
               import('../actions/email.js'),
-              account ? import('../internal/TempoAccount.js') : undefined,
+              account && !skipped
+                ? import('../internal/TempoAccount.js')
+                : undefined,
             ])
             const result = await EmailActions.signIn(config, request).catch(
               async (error: unknown) => {
@@ -506,7 +515,7 @@ export function email(options: email.Options = {}) {
               },
             )
             return { result, saved }
-          })().catch(change.fail)
+          })().catch((error: unknown) => change.fail(error, { unsent }))
 
           // The sign-in's own response holds the accounts. A browser sign-in without an access key
           // against a Tempo ID that predates them reads the account once. A refused read leaves the

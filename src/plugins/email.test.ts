@@ -870,6 +870,103 @@ describe('email', () => {
     }
   })
 
+  test('signIn sends no logout for a sign-in that another tab overtook with signOut with everywhere before the request that carries the code, so it ends no later sign-in of another app, and sends one after that request', async () => {
+    /**
+     * Starts `signIn` with `options` in one instance, signs out with `everywhere` in another
+     * instance on the same store, such as another tab, once the first one's request waits at
+     * Tempo ID, and then answers that request with a refusal. Returns the first instance's error
+     * and the requests of both.
+     */
+    async function run(options: { link?: string | undefined }) {
+      const answered = Promise.withResolvers<void>()
+      const reached = Promise.withResolvers<void>()
+      const requests: string[] = []
+      const url = 'https://id.example.com'
+      const store = Store.memory()
+      await store.setItem(
+        `tempo-id:session:${JSON.stringify([url, 'tempo-example-web', 42431])}`,
+        {
+          state: {
+            session: Session.from({
+              accessToken: 'access-token',
+              expiresAt: Date.now() + 60 * 60 * 1000,
+              refreshToken: 'refresh-token',
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          },
+          version: 0,
+        },
+      )
+      const tab = (name: string) =>
+        Accounts.create({
+          chain: 42431,
+          clientId: 'tempo-example-web',
+          fetch: async (input) => {
+            const { pathname } = new URL(
+              input instanceof Request ? input.url : input,
+            )
+            requests.push(`${name} ${pathname}`)
+            if (
+              pathname !== '/v1/auth/code/verify' &&
+              pathname !== '/v1/auth/passkey/options'
+            )
+              return Response.json({})
+            reached.resolve()
+            await answered.promise
+            return Response.json({ error: 'invalid_request' }, { status: 400 })
+          },
+          plugins: [email()],
+          store,
+          url,
+        })
+      const accounts = tab('form')
+      const other = tab('other')
+      await Promise.all([accounts.session.get(), other.session.get()])
+
+      const signingIn = accounts.email
+        .signIn({
+          accessKey: false,
+          code: '123456',
+          email: 'user@example.com',
+          link: options.link,
+        })
+        .catch((error: Error) => error.name)
+      await reached.promise
+      await other.signOut({ everywhere: true })
+      await expect
+        .poll(() => accounts.session.status.get().status)
+        .toBe('signedOut')
+      answered.resolve()
+
+      return { error: await signingIn, requests }
+    }
+
+    expect({
+      code: await run({}),
+      link: await run({ link: 'link' }),
+    }).toMatchInlineSnapshot(`
+      {
+        "code": {
+          "error": "Accounts.SupersededError",
+          "requests": [
+            "form /v1/auth/code/verify",
+            "other /oauth2/revoke",
+            "other /v1/auth/logout",
+            "form /v1/auth/logout",
+          ],
+        },
+        "link": {
+          "error": "Accounts.SupersededError",
+          "requests": [
+            "form /v1/auth/passkey/options",
+            "other /oauth2/revoke",
+            "other /v1/auth/logout",
+          ],
+        },
+      }
+    `)
+  })
+
   test('signIn that starts while a signOut waits for an earlier one sends the code once the later one empties the session', async () => {
     let release = () => {}
     const revoke = new Promise<void>((resolve) => {
@@ -1976,6 +2073,7 @@ describe('email', () => {
       }
 
       const prompts: string[] = []
+      const store = app.Store.memory()
       const accounts = app.Accounts.create({
         accessKey: { expiry: '1d', limits: [{ limit: '1', token: 'ousd' }] },
         chain: 42431,
@@ -1989,7 +2087,7 @@ describe('email', () => {
           }),
         ],
         redirectUri: 'https://example.com/',
-        store: app.Store.memory(),
+        store,
         url: `http://127.0.0.1:${port}`,
       })
       return {
@@ -2004,6 +2102,8 @@ describe('email', () => {
         prompts,
         remove: () => Fs.rmSync(file),
         requests,
+        store,
+        url: `http://127.0.0.1:${port}`,
       }
     }
 
@@ -2108,6 +2208,61 @@ describe('email', () => {
           .toMatchInlineSnapshot(`
           {
             "account": "0x1234567890123456789012345678901234567890",
+            "requests": [
+              "/v1/auth/code",
+              "/v1/auth/code/verify",
+            ],
+          }
+        `)
+      } finally {
+        await close()
+      }
+    })
+
+    test('signs in without it on a chain that Tempo ID refused as unlisted before', async () => {
+      const { accounts, close, remove, requests, store, url } = await bundled(
+        (url) => {
+          const claims = {
+            aud: 'tempo-example-web',
+            email: 'user@example.com',
+            exp: Math.floor(Date.now() / 1000) + 600,
+            iss: url,
+            sub: 'user_1',
+          }
+          return {
+            result: {
+              authorization: {
+                tokens: {
+                  access_token: 'access-token',
+                  expires_in: 3600,
+                  id_token: `e30.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.c2ln`,
+                  refresh_token: 'refresh-token',
+                },
+                type: 'tokens',
+              },
+              type: 'authorization',
+            },
+            user: { id: claims.sub },
+          }
+        },
+      )
+
+      try {
+        remove()
+        // Another instance on the store saved Tempo ID's refusal of the chain.
+        await store.setItem(`tempo-id:unlisted:${url}`, {
+          42431: Date.now() + 60_000,
+        })
+        await accounts.email.sendCode({ email: 'user@example.com' })
+        const session = await accounts.email.signIn({
+          accessKey: false,
+          code: '123456',
+          email: 'user@example.com',
+        })
+
+        expect({ account: session.account, requests }).toMatchInlineSnapshot(`
+          {
+            "account": undefined,
             "requests": [
               "/v1/auth/code",
               "/v1/auth/code/verify",

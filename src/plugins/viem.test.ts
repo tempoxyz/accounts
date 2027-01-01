@@ -12,6 +12,8 @@ import type { AddressInfo } from 'node:net'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
 import * as Consumers from 'node:stream/consumers'
+import * as V8 from 'node:v8'
+import * as Vm from 'node:vm'
 import { PGlite } from '@electric-sql/pglite'
 import * as Esbuild from 'esbuild'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
@@ -7550,6 +7552,51 @@ describe('viem on a Worker', () => {
 })
 
 describe('members', () => {
+  test('behavior: an instance that reads no action holds at most 150 kB more than one without the plugin, and a later read returns one action', () => {
+    // A script reads Node's collector after this flag.
+    V8.setFlagsFromString('--expose-gc')
+    const gc = Vm.runInNewContext('gc') as () => void
+    const create = (plugins: readonly Plugin.Plugin[]) =>
+      Accounts.create({
+        chain: 'testnet',
+        clientId: 'https://app.example',
+        plugins,
+        store: Store.memory(),
+      })
+    /** Returns the mean heap that an instance with the plugins of `plugins` holds, in bytes. */
+    const measure = (plugins: () => readonly Plugin.Plugin[]) => {
+      // The first instance holds what every later one shares, such as compiled code.
+      create(plugins())
+      gc()
+      const before = process.memoryUsage().heapUsed
+      const instances = Array.from({ length: 50 }, () => create(plugins()))
+      gc()
+      return (process.memoryUsage().heapUsed - before) / instances.length
+    }
+
+    const added = measure(() => [viem()]) - measure(() => [])
+    const accounts = Accounts.create({
+      chain: 'testnet',
+      clientId: 'https://app.example',
+      plugins: [viem()],
+      store: Store.memory(),
+    })
+
+    // A server can create an instance for each request, and most requests call no action.
+    expect(added).toBeLessThan(150_000)
+    expect({
+      kept: accounts.token === accounts.token,
+      keptAction: accounts.token.transferSync === accounts.token.transferSync,
+      listed: Object.keys(accounts).includes('token'),
+    }).toMatchInlineSnapshot(`
+      {
+        "kept": true,
+        "keptAction": true,
+        "listed": true,
+      }
+    `)
+  })
+
   test("keeps each action's helpers, such as `token.transfer.estimateGas`", () => {
     const accounts = Accounts.create({
       chain: 4217,
