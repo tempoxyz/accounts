@@ -2629,7 +2629,7 @@ describe('fetch with siwe', () => {
     ).toMatchInlineSnapshot(`
       [
         "__Host-tempo-id.siwe=<id>; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600",
-        "__Host-tempo-id.siwe.<id>=<start>; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600",
+        "__Host-tempo-id.siwe.<uuid>=<id>; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600",
       ]
     `)
     expect(
@@ -2639,7 +2639,7 @@ describe('fetch with siwe', () => {
     ).toMatchInlineSnapshot(`
       [
         "__Host-tempo-id.siwe=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
-        "__Host-tempo-id.siwe.<id>=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        "__Host-tempo-id.siwe.<uuid>=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
         "__Host-tempo-id.sid=<id>; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=86400",
         "__Host-tempo-id.switch=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
       ]
@@ -2695,7 +2695,7 @@ describe('fetch with siwe', () => {
       [
         "__Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
         "__Host-tempo-id.signed-out=1; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=34560000",
-        "__Host-tempo-id.siwe.<id>=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        "__Host-tempo-id.siwe.<uuid>=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
         "__Host-tempo-id.siwe=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
       ]
     `)
@@ -2712,7 +2712,6 @@ describe('fetch with siwe', () => {
         },
         "cookies": [
           "__Host-tempo-id.siwe=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
-          "__Host-tempo-id.siwe.<id>=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
         ],
         "logout": 204,
         "status": 400,
@@ -2819,7 +2818,6 @@ describe('fetch with siwe', () => {
         },
         "cookies": [
           "__Host-tempo-id.siwe=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
-          "__Host-tempo-id.siwe.<id>=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
         ],
         "logout": 204,
         "session": undefined,
@@ -2843,44 +2841,25 @@ describe('fetch with siwe', () => {
           await gate.promise
         },
       })
-      const account = privateKeyToAccount(generatePrivateKey())
-      const post = (
-        path: string,
-        responses: readonly Response[],
-        body?: unknown,
-      ) =>
-        accounts.handler.fetch(
-          new Request(`${origin}/accounts/auth/${path}`, {
-            ...(body ? { body: JSON.stringify(body) } : {}),
-            headers: { cookie: cookies(...responses), origin },
-            method: 'POST',
-          }),
-        )
-      const first = await post('siwe/challenge', [])
-      const { message } = (await first.json()) as { message: string }
-      const id = cookies(first).match(/__Host-tempo-id\.siwe=([^;]+)/)![1]!
+      const first = await post(accounts, 'siwe/challenge', [])
+      const { body, id } = await signed(first)
 
       // The first verification waits for the chain while the user starts the sign-in again.
-      const verifying = post('siwe/verify', [first], {
-        address: account.address,
-        message,
-        signature: await account.signMessage({ message }),
-      })
+      const verifying = post(accounts, 'siwe/verify', [first], body)
       await entered.promise
       const responses = [first]
       for (let index = 0; index < options.newer; index++)
-        responses.push(await post('siwe/challenge', responses))
-      // A message other than the newest challenge's refuses, and deletes the newest sign-in's cookies.
+        responses.push(await post(accounts, 'siwe/challenge', responses))
+      // A message other than the newest challenge's refuses, and deletes the pending cookie.
       if (options.refused)
         responses.push(
-          await post('siwe/verify', responses, {
-            address: account.address,
+          await post(accounts, 'siwe/verify', responses, {
+            ...body,
             message: 'message',
-            signature: '0x00',
           }),
         )
       const logout = options.signOut
-        ? await post('logout', responses)
+        ? await post(accounts, 'logout', responses)
         : undefined
       gate.resolve()
       const verify = await verifying
@@ -2925,6 +2904,296 @@ describe('fetch with siwe', () => {
           "session": undefined,
           "verify": 400,
         },
+      }
+    `)
+  })
+
+  test('POST /logout ends every SIWE sign-in of concurrent challenges, also the oldest during its verification', async () => {
+    const entered = Promise.withResolvers<void>()
+    const gate = Promise.withResolvers<void>()
+    const accounts = siweInstance({
+      read: async () => {
+        entered.resolve()
+        await gate.promise
+      },
+    })
+    const first = await post(accounts, 'siwe/challenge', [])
+    const { body, id } = await signed(first)
+    const verifying = post(accounts, 'siwe/verify', [first], body)
+    await entered.promise
+
+    // Each request carries the cookies of the first challenge alone, so none counts the others.
+    const concurrent = await Promise.all(
+      Array.from({ length: 6 }, () =>
+        post(accounts, 'siwe/challenge', [first]),
+      ),
+    )
+    const responses = [first, ...concurrent]
+    const logout = await post(accounts, 'logout', responses)
+    gate.resolve()
+    const verify = await verifying
+
+    expect({
+      held: siweIds(cookies(...responses)).length,
+      kept: cookies(...responses, logout),
+      logout: logout.status,
+      session: await accounts.backend.get({ id }),
+      verify: verify.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "held": 7,
+        "kept": "__Host-tempo-id.signed-out=1",
+        "logout": 204,
+        "session": undefined,
+        "verify": 400,
+      }
+    `)
+  })
+
+  test('POST /siwe/verify that repeats a running verification keeps the cookie of the SIWE sign-in, so POST /logout ends it', async () => {
+    const entered = Promise.withResolvers<void>()
+    const gate = Promise.withResolvers<void>()
+    const accounts = siweInstance({
+      read: async () => {
+        entered.resolve()
+        await gate.promise
+      },
+    })
+    const challenge = await post(accounts, 'siwe/challenge', [])
+    const { body, id } = await signed(challenge)
+    const verifying = post(accounts, 'siwe/verify', [challenge], body)
+    await entered.promise
+
+    // The first request spent the challenge, and waits for the chain.
+    const repeated = await post(accounts, 'siwe/verify', [challenge], body)
+    const held = cookies(challenge, repeated)
+    const logout = await post(accounts, 'logout', [challenge, repeated])
+    gate.resolve()
+    const verify = await verifying
+
+    expect({
+      held: siweIds(held).includes(id),
+      kept: cookies(challenge, repeated, logout),
+      repeated: repeated.status,
+      session: await accounts.backend.get({ id }),
+      verify: verify.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "held": true,
+        "kept": "__Host-tempo-id.signed-out=1",
+        "repeated": 400,
+        "session": undefined,
+        "verify": 400,
+      }
+    `)
+  })
+
+  test('POST /siwe/challenge holds the session ID only in the values of its cookies', async () => {
+    const accounts = siweInstance()
+
+    const challenge = await post(accounts, 'siwe/challenge', [])
+    const { id } = await signed(challenge)
+    const pairs = cookies(challenge)
+      .split('; ')
+      .map((pair) => pair.split('='))
+
+    expect(pairs.map(([name, value]) => [name?.includes(id), value === id]))
+      .toMatchInlineSnapshot(`
+      [
+        [
+          false,
+          true,
+        ],
+        [
+          false,
+          true,
+        ],
+      ]
+    `)
+  })
+
+  test('POST /siwe/challenge ends each SIWE sign-in past the newest 4 in the order of the request, and deletes its cookie', async () => {
+    const accounts = siweInstance()
+
+    // The names descend, and only the order of the cookies ranks the sign-ins.
+    const challenge = await accounts.handler.fetch(
+      new Request(`${origin}/accounts/auth/siwe/challenge`, {
+        headers: {
+          cookie: ['a', 'b', 'c', 'd', 'e', 'f']
+            .map((id, index) => `__Host-tempo-id.siwe.${9 - index}=${id}`)
+            .join('; '),
+          origin,
+        },
+        method: 'POST',
+      }),
+    )
+
+    expect(
+      challenge.headers
+        .getSetCookie()
+        .filter((cookie) => cookie.includes('Max-Age=0'))
+        .toSorted(),
+    ).toMatchInlineSnapshot(`
+      [
+        "__Host-tempo-id.siwe.8=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        "__Host-tempo-id.siwe.9=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+      ]
+    `)
+  })
+
+  test('POST /siwe/challenge above the limit keeps the session that a verification stored, and its cookie, so POST /logout ends it, also on a store without `update`', async () => {
+    /** Returns the session of the first sign-in after the challenge above the limit, and after a sign-out. */
+    async function run(store: Store.Store) {
+      const accounts = siweInstance({ store })
+      const first = await post(accounts, 'siwe/challenge', [])
+      const { body, id } = await signed(first)
+      const responses = [first]
+      for (let index = 0; index < 4; index++)
+        responses.push(await post(accounts, 'siwe/challenge', responses))
+
+      // The browser sends the next requests before it receives the answer of the verification.
+      const verify = await post(accounts, 'siwe/verify', [first], body)
+      responses.push(await post(accounts, 'siwe/challenge', responses))
+      const session = await accounts.backend.get({ id })
+      const named = siweIds(cookies(...responses)).includes(id)
+      await post(accounts, 'logout', responses)
+
+      return {
+        named,
+        session: session?.method,
+        signedOut: !(await accounts.backend.get({ id })),
+        verify: verify.status,
+      }
+    }
+    const { update: _, ...memory } = Store.memory()
+
+    expect(await Promise.all([run(Store.memory()), run(Store.from(memory))]))
+      .toMatchInlineSnapshot(`
+      [
+        {
+          "named": true,
+          "session": "siwe",
+          "signedOut": true,
+          "verify": 200,
+        },
+        {
+          "named": true,
+          "session": "siwe",
+          "signedOut": true,
+          "verify": 200,
+        },
+      ]
+    `)
+  })
+
+  test('POST /siwe/challenge above the limit keeps the cookie of a SIWE sign-in that it failed to end, so POST /logout or the next challenge ends it', async () => {
+    /** Returns the outcome of the verification of the first sign-in, which `path` meets. */
+    async function run(path: 'logout' | 'siwe/challenge') {
+      const entered = Promise.withResolvers<void>()
+      const gate = Promise.withResolvers<void>()
+      const memory = Store.memory()
+      const refused = new Set<string>()
+      const accounts = siweInstance({
+        read: async () => {
+          entered.resolve()
+          await gate.promise
+        },
+        store: Store.from({
+          ...memory,
+          update(key, fn) {
+            if (refused.delete(key))
+              return Promise.reject(new Error('Refused write.'))
+            return memory.update!(key, fn)
+          },
+        }),
+      })
+      const first = await post(accounts, 'siwe/challenge', [])
+      const { body, id } = await signed(first)
+      const verifying = post(accounts, 'siwe/verify', [first], body)
+      await entered.promise
+      const responses = [first]
+      for (let index = 0; index < 4; index++)
+        responses.push(await post(accounts, 'siwe/challenge', responses))
+
+      refused.add(`tempo-id:session:${id}`)
+      const failed = await post(accounts, 'siwe/challenge', responses)
+      responses.push(failed)
+      const named = siweIds(cookies(...responses)).includes(id)
+      responses.push(await post(accounts, path, responses))
+      gate.resolve()
+      const verify = await verifying
+
+      return {
+        failed: failed.status,
+        named: [named, siweIds(cookies(...responses)).includes(id)],
+        session: (await accounts.backend.get({ id }))?.method,
+        verify: verify.status,
+      }
+    }
+
+    expect(await Promise.all([run('logout'), run('siwe/challenge')]))
+      .toMatchInlineSnapshot(`
+      [
+        {
+          "failed": 200,
+          "named": [
+            true,
+            false,
+          ],
+          "session": undefined,
+          "verify": 400,
+        },
+        {
+          "failed": 200,
+          "named": [
+            true,
+            false,
+          ],
+          "session": undefined,
+          "verify": 400,
+        },
+      ]
+    `)
+  })
+
+  test('POST /siwe/challenge above the limit keeps each cookie with a custom sessions adapter without `cancel`', async () => {
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: origin,
+      handler: { basePath: '/accounts' },
+      plugins: [
+        backend({
+          sessions: () => {
+            const { cancel: _, ...sessions } = BackendSessions.create(
+              Accounts.from({ clientId: origin, url: 'http://127.0.0.1:9' }),
+              { store: Store.memory() },
+            )
+            return sessions
+          },
+        }),
+        siwe(),
+        viem({ transport: transport() }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+    const responses: Response[] = []
+    for (let index = 0; index < 6; index++)
+      responses.push(await post(accounts, 'siwe/challenge', responses))
+
+    expect({
+      held: siweIds(cookies(...responses)).length,
+      statuses: responses.map((response) => response.status),
+    }).toMatchInlineSnapshot(`
+      {
+        "held": 6,
+        "statuses": [
+          200,
+          200,
+          200,
+          200,
+          200,
+          200,
+        ],
       }
     `)
   })
@@ -3027,7 +3296,7 @@ describe('fetch with siwe', () => {
         "cookies": [
           "__Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
           "__Host-tempo-id.signed-out=1; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=34560000",
-          "__Host-tempo-id.siwe.<id>=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+          "__Host-tempo-id.siwe.<uuid>=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
           "__Host-tempo-id.siwe=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
         ],
         "status": 503,
@@ -3087,7 +3356,7 @@ describe('fetch with siwe', () => {
         "cookies": [
           "__Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
           "__Host-tempo-id.signed-out=1; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=34560000",
-          "__Host-tempo-id.siwe.<id>=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+          "__Host-tempo-id.siwe.<uuid>=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
           "__Host-tempo-id.siwe=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
         ],
         "status": 503,
@@ -3250,7 +3519,6 @@ describe('fetch with siwe', () => {
       {
         "cookies": [
           "__Host-tempo-id.siwe=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
-          "__Host-tempo-id.siwe.<id>=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
         ],
         "missing": [
           400,
@@ -5374,13 +5642,17 @@ function cookies(...responses: readonly Response[]) {
   return [...jar].map(([name, value]) => `${name}=${value}`).join('; ')
 }
 
-/** Returns a `Set-Cookie` value with the session ID and the start of a sign-in in progress masked. */
+/** Returns a `Set-Cookie` value with the IDs and the start of a sign-in in progress masked. */
 function masked(cookie: string) {
   return cookie
     .replace(
-      /^(__Host-[\w-]+\.(?:pending|siwe)\.)[\w-]+=([0-9a-z]+(?=[!~:;]))?/,
+      /^(__Host-[\w-]+\.pending\.)[\w-]+=([0-9a-z]+(?=[!~:]))?/,
       (_, prefix: string, start?: string) =>
         `${prefix}<id>=${start ? '<start>' : ''}`,
+    )
+    .replace(
+      /^(__Host-[\w-]+\.siwe\.)[\w-]+=([\w-]+)?/,
+      (_, prefix: string, id?: string) => `${prefix}<uuid>=${id ? '<id>' : ''}`,
     )
     .replace(/^(__Host-[\w-]+\.pending=)[\w-]+/, '$1<id>')
     .replace(/^(__Host-tempo-id\.switch=)[\w-]+/, '$1<id>')
@@ -5492,6 +5764,43 @@ function transport(options: { read?: (() => Promise<void>) | undefined } = {}) {
       },
     },
     { retryCount: 0 },
+  )
+}
+
+/** Posts `body` to the route `path` of a {@link siweInstance}, from a browser that received `responses`. */
+function post(
+  accounts: ReturnType<typeof siweInstance>,
+  path: string,
+  responses: readonly Response[],
+  body?: unknown,
+) {
+  return accounts.handler.fetch(
+    new Request(`${origin}/accounts/auth/${path}`, {
+      ...(body ? { body: JSON.stringify(body) } : {}),
+      headers: { cookie: cookies(...responses), origin },
+      method: 'POST',
+    }),
+  )
+}
+
+/** Returns the session ID of a `challenge` response, and the body that verifies its message for a new account. */
+async function signed(challenge: Response) {
+  const account = privateKeyToAccount(generatePrivateKey())
+  const { message } = (await challenge.json()) as { message: string }
+  return {
+    body: {
+      address: account.address,
+      message,
+      signature: await account.signMessage({ message }),
+    },
+    id: cookies(challenge).match(/__Host-tempo-id\.siwe=([^;]+)/)![1]!,
+  }
+}
+
+/** Returns the session IDs of the SIWE sign-ins whose own cookies the `Cookie` header `cookie` holds. */
+function siweIds(cookie: string) {
+  return [...cookie.matchAll(/__Host-tempo-id\.siwe\.[\w-]+=([\w-]+)/g)].map(
+    ([, id]) => id,
   )
 }
 

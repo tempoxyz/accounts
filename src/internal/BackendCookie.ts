@@ -130,9 +130,9 @@ export const grant = '__Secure-tempo-id-grant'
 export const pendingPrefix = '__Host-tempo-id.pending.'
 
 /**
- * The prefix of the cookie of each SIWE sign-in in progress, which the session ID of the sign-in
- * follows. Each holds the sign-in's start, for 10 minutes. `names.siwe` names only the newest, so a
- * sign-out finds an earlier one, whose verification can still run, through its own cookie.
+ * The prefix of the cookie of each SIWE sign-in in progress, which a random UUID follows. Each holds
+ * the session ID of the sign-in, for 10 minutes. `names.siwe` names only the newest, so a sign-out
+ * finds an earlier one, whose verification can still run, through its own cookie.
  */
 export const siwePrefix = '__Host-tempo-id.siwe.'
 

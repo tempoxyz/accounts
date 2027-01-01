@@ -34,6 +34,8 @@ async function run(
       contents: [
         "import * as Accounts from '../Accounts.ts'",
         "import { backend } from '../plugins/backend.ts'",
+        "import { siwe } from '../plugins/siwe.ts'",
+        "import { viem } from '../plugins/viem.ts'",
         "import { DurableObject, Sessions } from './index.ts'",
         'const dpop = async (jwk) => ({ jwk: { crv: jwk.crv, kty: jwk.kty, x: jwk.x, y: jwk.y }, privateKey: await crypto.subtle.importKey("jwk", jwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]) })',
         // `reset` ends the object's memory and its calls in progress, as a deployment does.
@@ -798,6 +800,50 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
           "Accounts.PendingNotFoundError",
           "Accounts.PendingNotFoundError",
           "session_3",
+        ],
+      }
+    `)
+  })
+
+  test('behavior: a SIWE challenge above the limit ends only a sign-in in progress in its object, and keeps the cookie of each other one, also with an object of an earlier release', async () => {
+    const result = await run([
+      "const sessions = Sessions.durableObject(namespace)({ clientId: 'app', scope: 'openid', url: 'http://127.0.0.1:9' })",
+      "const scoped = Accounts.create({ chain: 42431, clientId: 'https://app.example.com', plugins: [backend({ sessions: () => sessions }), siwe(), viem()], url: 'http://127.0.0.1:9' })",
+      'const now = Date.now()',
+      "const session = { address: '0x0000000000000000000000000000000000000001', chainId: 42431, expiresAt: now + 3600000, issuedAt: now, message: 'message', method: 'siwe' }",
+      'const save = (id) => sessions.save({ id, session }).then((saved) => saved.id, (e) => e.name)',
+      "for (const id of ['saved', 'pending', 'earlier']) {",
+      "  await sessions.issue({ challenge: { expiresAt: now + 600000, message: 'message' }, id })",
+      '  await sessions.take({ id })',
+      '}',
+      "await save('saved')",
+      "const origin = 'https://app.example.com'",
+      // The cookies of four newer sign-ins follow those of `ids`, so the challenge ends each of `ids`.
+      'const deleted = async (ids) => {',
+      "  const cookie = [...ids, '1', '2', '3', '4'].map((id) => `__Host-tempo-id.siwe.cookie_${id}=${id}`).join('; ')",
+      "  const response = await scoped.handler.fetch(new Request(`${origin}/api/auth/siwe/challenge`, { headers: { cookie, origin }, method: 'POST' }))",
+      "  return [response.status, ...response.headers.getSetCookie().filter((value) => value.includes('Max-Age=0')).map((value) => value.split('=')[0])]",
+      '}',
+      "const current = await deleted(['saved', 'pending'])",
+      // An object of an earlier release serves no `cancel`.
+      'SESSIONS.prototype.cancel = undefined',
+      "const earlier = await deleted(['earlier'])",
+      "return Response.json({ current, earlier, kept: (await sessions.get({ id: 'saved' }))?.method, saves: [await save('pending'), await save('earlier')] })",
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "current": [
+          200,
+          "__Host-tempo-id.siwe.cookie_pending",
+        ],
+        "earlier": [
+          200,
+        ],
+        "kept": "siwe",
+        "saves": [
+          "Accounts.PendingNotFoundError",
+          "earlier",
         ],
       }
     `)
