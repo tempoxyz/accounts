@@ -5231,6 +5231,59 @@ describe('mpp', () => {
     },
   )
 
+  test.each(['fetch', 'mcp', 'session'] as const)(
+    "pays the first offer of %s that the access key's limits cover, once they refuse the endpoint's first one",
+    async (kind) => {
+      const ousd = '0x20c0000000000000000000006a37da5c996874be'
+      const pathUsd = '0x20c0000000000000000000000000000000000000'
+      const limit = (token: Address.Address) => ({ limit: 1_000_000n, token })
+
+      const tokens = {
+        // The app's order decides alone.
+        app: await offered(kind, {
+          limits: [limit(ousd)],
+          offers: [{ currency: ousd }, { currency: pathUsd }],
+          orderChallenges: (candidates) => [...candidates].reverse(),
+        }),
+        // The access key covers the endpoint's first offer.
+        both: await offered(kind, {
+          limits: [limit(ousd), limit(pathUsd)],
+          offers: [{ currency: pathUsd }, { currency: ousd }],
+        }),
+        // The offer that the access key covers costs more than the endpoint's first one.
+        costlier: await offered(kind, {
+          limits: [limit(ousd)],
+          offers: [{ currency: pathUsd }, { amount: '0.02', currency: ousd }],
+        }),
+        // The first offer is above the whole limit of its token.
+        exceeded: await offered(kind, {
+          limits: [limit(ousd), limit(pathUsd)],
+          offers: [{ amount: '5', currency: pathUsd }, { currency: ousd }],
+        }),
+        // No limit covers an offer, so the endpoint's order stays.
+        none: await offered(kind, {
+          limits: [limit('0x20c000000000000000000000f37de3740adec032')],
+          offers: [{ currency: pathUsd }, { currency: ousd }],
+        }),
+        second: await offered(kind, {
+          limits: [limit(ousd)],
+          offers: [{ currency: pathUsd }, { currency: ousd }],
+        }),
+      }
+
+      expect(tokens).toMatchInlineSnapshot(`
+        {
+          "app": "pathUSD",
+          "both": "pathUSD",
+          "costlier": "pathUSD",
+          "exceeded": "OUSD",
+          "none": "pathUSD",
+          "second": "OUSD",
+        }
+      `)
+    },
+  )
+
   test('rejects an MCP tool call with the error of the client, whose cause carries a charge on another chain', async () => {
     const failure = new Error('The adapter failed.', {
       cause: {
@@ -11335,6 +11388,114 @@ function offer(chainId?: number) {
       recipient: '0x00000000000000000000000000000000000000aa',
     },
   })
+}
+
+/**
+ * Returns the symbol of the token that the first fill of a payment of an endpoint with
+ * `options.offers` spends. The node refuses each request, so the payment ends at its fill.
+ */
+async function offered(
+  kind: 'fetch' | 'mcp' | 'session',
+  options: {
+    /** The token limits of the access key. */
+    limits: KeyAuthorization.KeyAuthorization['limits']
+    /** The endpoint's offers, each of 0.01 by default. */
+    offers: readonly {
+      amount?: string | undefined
+      currency: Address.Address
+    }[]
+    /** The app's order of the offers. Absent, the payer orders them. */
+    orderChallenges?: mpp.OrderChallenges | undefined
+  },
+) {
+  const { limits, offers, orderChallenges } = options
+  const challenges = offers.map(({ amount = '0.01', currency }) => {
+    const request = {
+      amount,
+      chainId: 42431,
+      currency,
+      decimals: 6,
+      recipient: '0x00000000000000000000000000000000000000aa',
+    } as const
+    if (kind === 'session')
+      return Challenge.fromMethod(Methods.session, {
+        id: currency,
+        realm: 'mpp.test',
+        request: {
+          ...request,
+          sessionProtocol: 'v2',
+          suggestedDeposit: '0.05',
+          unitType: 'request',
+        },
+      })
+    return Challenge.fromMethod(Methods.charge, {
+      id: currency,
+      realm: 'mpp.test',
+      request,
+    })
+  })
+  // The calls of each fill, whose target or arguments name the token that it spends.
+  const fills: string[] = []
+  const transport = custom(
+    {
+      request(request: { method: string; params?: unknown }) {
+        if (request.method === 'eth_fillTransaction')
+          fills.push(
+            JSON.stringify(
+              (request.params as [{ calls: unknown }])[0].calls,
+            ).toLowerCase(),
+          )
+        return Promise.reject(
+          new Error(`The node does not answer ${request.method}.`),
+        )
+      },
+    },
+    { retryCount: 0 },
+  )
+  const payer = instance({
+    fetch: () =>
+      Promise.resolve(
+        new Response(null, {
+          headers: {
+            'WWW-Authenticate': challenges.map(Challenge.serialize).join(', '),
+          },
+          status: 402,
+        }),
+      ),
+    transport,
+  }).mpp({
+    ...(orderChallenges ? { orderChallenges } : {}),
+    session: session({ expiry: 86_400, limits }),
+  })
+
+  await (() => {
+    if (kind === 'mcp')
+      return payer
+        .mcp({
+          callTool: () =>
+            Promise.reject(
+              Object.assign(new Error('Payment Required'), {
+                code: -32042,
+                data: { challenges },
+              }),
+            ),
+        })
+        .callTool({ arguments: {}, name: 'fortune' })
+    if (kind === 'session')
+      return payer
+        .session()
+        .fetch(
+          'https://mpp.test/paid',
+          (orderChallenges ? { orderChallenges } : {}) as RequestInit,
+        )
+    return payer.fetch('https://mpp.test/paid')
+  })().catch(() => undefined)
+
+  const [fill = ''] = fills
+  if (fill.includes('20c0000000000000000000006a37da5c996874be')) return 'OUSD'
+  if (fill.includes('20c0000000000000000000000000000000000000'))
+    return 'pathUSD'
+  return undefined
 }
 
 /**
