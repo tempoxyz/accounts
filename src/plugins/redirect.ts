@@ -17,6 +17,7 @@ import {
   RequestError,
   SupersededError,
 } from '../Accounts.js'
+import * as Api from '../internal/Api.js'
 import * as Callback from '../internal/Callback.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
 import type * as Funding from '../internal/Funding.js'
@@ -59,7 +60,8 @@ import * as Session from '../Session.js'
  * Without `open`, the plugin's `restore` hook completes the redirect at the first `session.get()`
  * of a page load. It checks the callback's state, redeems its code once, and removes `code`, `iss`,
  * and `state` from the address bar. An app calls `session.get()` before any routing that reads the
- * URL. Without `code` or `state`, the app’s `error` and `guest` parameters load no redirect actions.
+ * URL. The app's own `error`, `guest`, or `state` parameter, such as `?state=CA`, loads no redirect
+ * actions. Neither does a `code` on a page other than a redirect URI.
  * If several instances of the page share a `store`, each `session.get()` returns the session of the
  * redirect, from one code exchange.
  * A page other than a redirect URI keeps a `code` that it did not request, such as the callback of
@@ -1292,10 +1294,13 @@ export function redirect(options: redirect.Options = {}) {
               if (typeof location === 'undefined') return Promise.resolve()
               const pending = completing.get(context.config)
               if (pending) return pending
-              // Skip loading redirect actions when the URL carries no callback parameters and this
-              // store has not already started completing a callback on this page.
+              // Skip loading redirect actions when the page is no callback and this store has not
+              // already started completing a callback on this page.
               const store = DefaultStore.get(context.config.store)
-              if (!hasCallback() && (!store || !completedStores.has(store)))
+              if (
+                !hasCallback(context.config) &&
+                (!store || !completedStores.has(store))
+              )
                 return Promise.resolve()
               if (store) completedStores.add(store)
               let settle = () => {}
@@ -1439,27 +1444,40 @@ export function redirect(options: redirect.Options = {}) {
       },
     },
     id: 'redirect',
-    setup() {
+    setup(context) {
       // The restore waits for the store before it completes a callback, so the actions load beside
       // the reads. A store over a network then adds no round trip before the code exchange. The
       // restore reports a failed load. A browser can keep a failed load until a reload, so an offline
       // page leaves it to the restore.
-      if (!open && hasCallback() && navigator.onLine !== false)
+      if (!open && hasCallback(context.config) && navigator.onLine !== false)
         void import('../actions/redirect.js').catch(() => undefined)
     },
   })
 }
 
 /**
- * Returns whether the page's URL holds the parameters of a callback. A denial and a guest selection
- * hold `state`, and an unsolicited code still needs its cleanup. `false` outside a page.
+ * Returns whether the page's URL can be a callback of the instance. Each response of Tempo ID, also a
+ * denial and a guest selection, holds a `state` of the package. An unsolicited code still needs its
+ * cleanup on a page that Tempo ID returns to. `false` outside a page, and for the app's own
+ * parameters.
  */
-function hasCallback() {
+function hasCallback(config: Plugin.Context['config']) {
   // Deno without `--location` throws at a read of `location`, so only a document shows a page.
   if (typeof document === 'undefined' || typeof location === 'undefined')
     return false
-  const params = new URLSearchParams(location.search)
-  return params.has('code') || params.has('state')
+  const url = new URL(location.href)
+  if (Callback.stated(url)) return true
+  if (!url.searchParams.has('code')) return false
+  // The ticket of an abandoned redirect can name another redirect URI, which the actions read.
+  try {
+    if (sessionStorage.getItem(Callback.ticketKey)) return true
+  } catch {
+    // Without the tab's storage, no redirect left a ticket.
+  }
+  return Callback.returned(url, {
+    issuer: Api.issuer(config),
+    redirectUris: [config.redirectUri ?? url.origin],
+  })
 }
 
 /**
