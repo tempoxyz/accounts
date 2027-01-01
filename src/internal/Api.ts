@@ -2107,23 +2107,26 @@ export function withoutAccessKey(
 export type WithoutAccessKey = Omit<Authorization, 'accessKey' | 'signer'>
 
 /**
- * Throws `Accounts.RequestError` with `server_error` and status 0 for a lazy chunk load that fails
- * in a browser without a connection, as the loaded action throws offline, with the failure as its
- * `cause`. Rethrows any other failure.
+ * Throws `Accounts.RequestError` with `server_error` and status 0 for a lazy chunk load that fails,
+ * as a request without a response does, with the failure as its `cause`. In a browser that reports no
+ * connection, the message is that of the loaded action offline. `navigator.onLine` is `true` on a
+ * network that drops each request, so it decides only the message.
  */
 export function unloaded(
   error: unknown,
   options: unloaded.Options = {},
 ): never {
   const { noun } = options
-  if (globalThis.navigator?.onLine !== false) throw error
   throw new RequestError({
     cause: error,
     code: 'server_error',
-    message:
-      noun === undefined
-        ? 'The browser is offline, so the sign-in receives no response. Check the connection, then sign in again.'
-        : `The browser is offline, so the ${noun} receives no response. Check the connection, then try again.`,
+    message: (() => {
+      if (globalThis.navigator?.onLine !== false)
+        return `The code of the ${noun ?? 'sign-in'} did not load. Check the connection, then load the app again.`
+      if (noun === undefined)
+        return 'The browser is offline, so the sign-in receives no response. Check the connection, then sign in again.'
+      return `The browser is offline, so the ${noun} receives no response. Check the connection, then try again.`
+    })(),
     status: 0,
   })
 }
