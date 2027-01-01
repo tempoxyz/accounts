@@ -54,10 +54,17 @@ export function fromSession(
     accessKey && AccessKey.held(accessKey)
       ? AccessKey.toAccount(AccessKey.from(accessKey))
       : undefined
+  // Without `accessKey`, the session's account belongs to the instance's chain, and an expired
+  // access key there names no account ahead of it.
+  const own =
+    !session.accessKey && chainId === config.chainId
+      ? session.account
+      : undefined
   // An access key on the chain names the account there. Without one, the account of another
   // chain's access key stands in, until a transaction requests an access key on this chain.
   const address =
     accessKeyAccount?.address ??
+    (accessKey ? accessKey.account : own?.address) ??
     found?.account ??
     session.accessKey?.account ??
     session.account?.address ??
@@ -79,7 +86,7 @@ export function fromSession(
         return Number(session.accessKey.chainId) === chainId
           ? session.account
           : undefined
-      return found || chainId !== config.chainId ? undefined : session.account
+      return accessKey ? undefined : own
     })()
     if (!account) return deferred(config, { accessToken, address, chainId })
     return ownerSigners(config, { account, address })

@@ -21948,6 +21948,72 @@ describe('switchChain', () => {
     `)
   })
 
+  test('keeps the session at a switch to a chain whose access key expired, with the access key in `accessKeys`', async () => {
+    const store = Store.memory()
+    const expiry = Math.floor(Date.now() / 1000) - 60
+    // The user switched to 42431 while the access key on 4217 lived, and returns after it expired.
+    await store.setItem(`${name}:chain`, 42431)
+    await save(store, { accessKeys: [await createAccessKey(4217, expiry)] })
+    const accounts = Accounts.create({ ...options, store })
+    const before = await accounts.session.get()
+
+    await accounts.switchChain({ chainId: 4217 })
+    const session = await accounts.session.get()
+    const restored = Accounts.create({ ...options, store })
+    const restoredSession = await restored.session.get()
+
+    expect(before?.refreshToken).toMatchInlineSnapshot(`"refresh-token"`)
+    expect(accounts.config.chainId).toMatchInlineSnapshot(`4217`)
+    expect(accounts.session.status.get().status).toMatchInlineSnapshot(
+      `"signedIn"`,
+    )
+    expect(session?.refreshToken).toMatchInlineSnapshot(`"refresh-token"`)
+    expect(chains(session)).toMatchInlineSnapshot(`
+      {
+        "accessKey": undefined,
+        "accessKeys": [
+          4217,
+        ],
+      }
+    `)
+    // The access key names the account on the chain, and a transaction renews it.
+    expect(
+      session?.accessKeys?.[0]?.account === owner.address,
+    ).toMatchInlineSnapshot(`true`)
+    expect(chains(restoredSession)).toMatchInlineSnapshot(`
+      {
+        "accessKey": undefined,
+        "accessKeys": [
+          4217,
+        ],
+      }
+    `)
+    expect(restoredSession?.refreshToken).toMatchInlineSnapshot(
+      `"refresh-token"`,
+    )
+  })
+
+  test('keeps the session that another tab holds on another chain when the access key of an instance on its chain expires', async () => {
+    const store = Store.memory()
+    const expiry = Math.floor(Date.now() / 1000) + 2
+    await save(store, { accessKey: await createAccessKey(4217, expiry) })
+    const accounts = Accounts.create({ ...options, store })
+    const tab = Accounts.create({ ...options, store })
+    await Promise.all([accounts.session.get(), tab.session.get()])
+
+    await tab.switchChain({ chainId: 42431 })
+    await expect
+      .poll(() => Date.now() > expiry * 1000, { timeout: 5_000 })
+      .toBe(true)
+    const session = await accounts.session.get()
+
+    expect(session?.refreshToken).toMatchInlineSnapshot(`"refresh-token"`)
+    expect(tab.session.status.get().status).toMatchInlineSnapshot(`"signedIn"`)
+    expect((await tab.session.get())?.refreshToken).toMatchInlineSnapshot(
+      `"refresh-token"`,
+    )
+  })
+
   test('rolls back the chain and rejects when the session write fails after access keys expire mid-switch', async () => {
     const memory = Store.memory()
     let initial: Session.Any | undefined

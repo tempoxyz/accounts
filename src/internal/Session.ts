@@ -1214,6 +1214,7 @@ export function create(options: create.Options): create.ReturnType {
       return machines.replaces({
         current,
         failed: writes.failed(),
+        outlived: machines.outlives(stored, { current }),
         stored,
       })
     })()
@@ -5181,6 +5182,32 @@ export declare namespace toChain {
 }
 
 /**
+ * Returns `session` on `chainId` at a switch, as {@link toChain} does. A session that acts without an
+ * access key keeps its expired access keys in `accessKeys`, so none becomes `accessKey` and ends the
+ * session. Its account of the earlier chain drops. The kept expired session of a renewal moves with
+ * {@link toChain}, so the renewal requests its access key again.
+ *
+ * @example
+ * ```ts
+ * const next = toChain_switch(session, { chainId: tempoTestnet.id })
+ * ```
+ */
+export function toChain_switch(
+  session: Session.Any,
+  options: toChain.Options,
+): Session.Any {
+  if (!parked(session)) return toChain(session, options)
+  return withoutAccount(session)
+}
+
+/** Returns `session` without its account, or `session` itself when it holds none. */
+function withoutAccount(session: Session.Any): Session.Any {
+  if (!session.account) return session
+  const { account: _account, ...rest } = session
+  return rest
+}
+
+/**
  * Returns the session that a change commits. A sign-in requests its access key on the instance's
  * chain at its start, which a switch can leave during it. That session follows the instance's
  * chain: its access key waits in `accessKeys`, and an account without an access key drops, since it
@@ -5223,9 +5250,26 @@ function selected(
 ): Session.Any | undefined {
   const { chainId } = options
   if (!session || Number(session.accessKey?.chainId) === chainId) return session
+  // Each context reads the account of a session that acts without an access key on its own chain,
+  // since the stored one can belong to another context's chain.
+  if (parked(session)) return withoutAccount(session)
   if (!session.accessKeys?.some((entry) => Number(entry.chainId) === chainId))
     return session
   return toChain(session, { chainId })
+}
+
+/**
+ * Returns whether `session` acts without an access key, holds only expired access keys, and
+ * renews its tokens with a refresh token, such as after a switch to a chain without an access key.
+ * The expired access keys stay in `accessKeys`: each names its account on its chain, and a
+ * transaction renews it with its permissions. None becomes `accessKey`, which would end the session.
+ */
+function parked(session: Session.Any) {
+  if (session.accessKey || !session.refreshToken) return false
+  return (
+    !!session.accessKeys?.length &&
+    session.accessKeys.every((entry) => AccessKeyMeta.expired(entry))
+  )
 }
 
 /** Returns the sorted IDs of the access keys of `session`, on every chain, as one string. */
@@ -8060,6 +8104,19 @@ export namespace machines {
     const { chainId, current, stored } = options
     // A guest session holds no access keys to arrange.
     if (stored && Session.guest(stored)) return stored
+    // A session that acts without an access key keeps its layout, so no expired access key becomes
+    // `accessKey` again. Its stored account can belong to another context's chain, so the instance
+    // keeps its own account of the same user, or reads one again.
+    if (stored && parked(stored)) {
+      const rest = withoutAccount(stored)
+      const own =
+        current &&
+        !current.accessKey &&
+        Session.subject(current) === Session.subject(stored)
+          ? current.account
+          : undefined
+      return own && !Session.guest(rest) ? { ...rest, account: own } : rest
+    }
 
     // One public key can act on several chains, so the chain and the key ID identify an entry.
     const id = (entry: NonNullable<Session.Any['accessKey']>) =>
@@ -8158,16 +8215,38 @@ export namespace machines {
   }
 
   /**
+   * Returns whether `stored` outlives the instance's session: the instance's session expired, and
+   * the stored one did not, such as the copy that another context saved at a switch to a chain
+   * without an access key.
+   */
+  export function outlives(
+    stored: Session.Any | undefined,
+    options: { current: Session.Any | undefined },
+  ): boolean {
+    const { current } = options
+    if (!stored || !current) return false
+    return Session.expired(current) && !Session.expired(stored)
+  }
+
+  /**
    * Returns whether the stored session replaces the instance's, as {@link newer} decides. After a
    * failed write, the store can hold this instance's earlier copy, such as the session that a
-   * sign-out failed to empty, so only the same user's later tokens replace it.
+   * sign-out failed to empty, so only the same user's later tokens replace it. A stored copy of the
+   * instance's own tokens that outlives its access key replaces it too, such as the copy that another
+   * tab saved at a switch to a chain without an access key.
    */
   export function replaces(
     options: machines.replaces.Options,
   ): machines.replaces.ReturnType {
-    const { current, failed, stored } = options
-    if (!failed) return machines.newer(stored, current)
+    const { current, failed, outlived, stored } = options
+    if (!failed && machines.newer(stored, current)) return true
     if (!stored || !current) return false
+    if (!failed)
+      return (
+        !!outlived &&
+        !!stored.refreshToken &&
+        stored.refreshToken === current.refreshToken
+      )
     if (Session.subject(stored) !== Session.subject(current)) return false
     return later(stored, { other: current })
   }
@@ -8178,6 +8257,8 @@ export namespace machines {
       current: Session.Any | undefined
       /** Whether the last write to the store failed. */
       failed: boolean
+      /** Whether the instance's session expired, and the stored one did not. Defaults to `false`. */
+      outlived?: boolean | undefined
       /** The session that the store holds. */
       stored: Session.Any | undefined
     }

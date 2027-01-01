@@ -1900,7 +1900,9 @@ export type Accounts<
      * Switches run one at a time, in call order, so the last call wins.
      *
      * An access key belongs to one chain. The session's access key on that chain becomes its
-     * `accessKey`, and its other access keys move to `accessKeys`. A session without an access key
+     * `accessKey`, and its other access keys move to `accessKeys`. If that access key expired while
+     * the session acted without an access key on another chain, it stays in `accessKeys`, and the
+     * session stays signed in without an access key until a transaction renews it. A session without an access key
      * on the selected chain reads its account there before the selection, with the session's access
      * token, since an account's owners, and its address, can differ by chain. A third-party client ID,
      * such as an origin, sends no read, since Tempo ID returns the account only to a first-party app. A failed read rejects
@@ -4821,7 +4823,7 @@ export function create<
           // A local or guest session's account is the owner key's on every chain, so Tempo ID reads
           // none.
           Session.tempoId(held) &&
-          !InternalSession.toChain(held, { chainId }).accessKey &&
+          !InternalSession.toChain_switch(held, { chainId }).accessKey &&
           !ClientId.thirdParty(config.clientId) &&
           // A session that signed in without a Tempo Account holds none to read.
           withAccount(held)
@@ -4924,7 +4926,7 @@ export function create<
             const latest = await session.reload()
             // A guest session's account is the same on every chain.
             if (!latest || Session.guest(latest)) return
-            const moved = InternalSession.toChain(latest, { chainId })
+            const moved = InternalSession.toChain_switch(latest, { chainId })
             if (Session.guest(moved)) return
             // A session without access keys holds no account of another chain, also when the read
             // found none.

@@ -23,7 +23,7 @@ import {
   test,
 } from 'vite-plus/test'
 import { getShortestPaths } from 'xstate/graph'
-import { create, machines, toChain } from './Session.js'
+import { create, machines, toChain, toChain_switch } from './Session.js'
 
 describe('machines.session', () => {
   /** A saved session whose access key expired, which an authorization renews. */
@@ -3541,6 +3541,53 @@ describe('machines.session', () => {
 
         expect(fields(result)).toEqual(expected)
       })
+
+    test('drops the stored account of a session without `accessKey` whose access keys expired, and keeps the held account of the same user', () => {
+      const lapsed = {
+        account: '0x1',
+        chainId: 1337,
+        keyAuthorization: { expiry: 1, keyId: '0xe' },
+      } as never
+      // Another context read this account on its own chain.
+      const stored = Session.from({
+        ...renewed,
+        accessKeys: [lapsed],
+        account: { address: '0xb' } as never,
+      })
+      const current = Session.from({
+        ...renewed,
+        accessKeys: [lapsed],
+        account: { address: '0xa' } as never,
+      })
+
+      const cold = machines.arranged({
+        chainId: 1337,
+        current: undefined,
+        stored,
+      })
+      const kept = machines.arranged({ chainId: 1337, current, stored })
+      const another = machines.arranged({
+        chainId: 1337,
+        current: { ...current, user: other.user },
+        stored,
+      })
+
+      expect({
+        another: another?.account?.address,
+        cold: cold?.account?.address,
+        kept: kept?.account?.address,
+        keptAccessKeys: kept ? fields(kept).accessKeys : undefined,
+      }).toMatchInlineSnapshot(`
+        {
+          "another": undefined,
+          "cold": undefined,
+          "kept": "0xa",
+          "keptAccessKeys": [
+            "1337:0xe:",
+          ],
+        }
+      `)
+    })
   })
 
   describe('empties', () => {
@@ -3595,6 +3642,20 @@ describe('machines.session', () => {
 
         expect(result).toBe(expected)
       })
+
+    test("returns true for the instance's own tokens only when the stored copy outlives its access key and no write failed", () => {
+      const replaces = (failed: boolean, outlived: boolean) =>
+        machines.replaces({
+          current: expired,
+          failed,
+          outlived,
+          stored: expired,
+        })
+
+      expect(replaces(false, true)).toMatchInlineSnapshot(`true`)
+      expect(replaces(false, false)).toMatchInlineSnapshot(`false`)
+      expect(replaces(true, true)).toMatchInlineSnapshot(`false`)
+    })
   })
 
   describe('revokesReplaced', () => {
@@ -7517,6 +7578,62 @@ describe('toChain', () => {
       ...base,
       accessKeys: [accessKeyA],
     })
+  })
+
+  test('moves the kept expired session of a renewal back to the chain of its access key', () => {
+    const expired = {
+      account: '0x1',
+      chainId: 4217,
+      keyAuthorization: { expiry: 1, keyId: '0xc' },
+    } as never
+    const renewing = { ...base, accessKey: expired }
+    const keeps = (moved: number, session: Session.Any | undefined) =>
+      machines.keeps({
+        context: { moved, renewing: undefined } as never,
+        event: { renewing: session, session: undefined },
+      }).renewing
+
+    const away = keeps(42431, renewing)
+    const back = keeps(4217, away)
+
+    expect({
+      away: away?.accessKey?.chainId,
+      back: back?.accessKey?.chainId,
+    }).toMatchInlineSnapshot(`
+      {
+        "away": undefined,
+        "back": 4217,
+      }
+    `)
+  })
+
+  test('keeps the expired access keys of a session without `accessKey` in `accessKeys` at a switch, and drops the account', () => {
+    const expired = {
+      account: '0x1',
+      chainId: 4217,
+      keyAuthorization: { expiry: 1, keyId: '0xc' },
+    } as never
+    const session = { ...base, accessKeys: [expired], account }
+    const { refreshToken: _refreshToken, ...withoutRefresh } = session
+
+    const moved = toChain_switch(session, { chainId: 4217 })
+    const unrenewable = toChain_switch(withoutRefresh, { chainId: 4217 })
+
+    expect({
+      accessKey: moved.accessKey?.chainId,
+      accessKeys: moved.accessKeys?.map((entry) => entry.chainId),
+      account: moved.account,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessKey": undefined,
+        "accessKeys": [
+          4217,
+        ],
+        "account": undefined,
+      }
+    `)
+    expect(toChain_switch(moved, { chainId: 4217 })).toBe(moved)
+    expect(unrenewable.accessKey?.chainId).toMatchInlineSnapshot(`4217`)
   })
 
   test('keeps one copy of an access key that a saved session holds in both `accessKey` and `accessKeys`', () => {

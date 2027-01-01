@@ -106,6 +106,34 @@ describe('fromSession', () => {
     `)
   })
 
+  test("names the session's account on the instance's chain, and signs with its owners, beside an expired parked access key there", async () => {
+    const address = '0x0000000000000000000000000000000000000002'
+    // The session switched back to 4217, whose access key expired, and read its account there.
+    const session = {
+      accessKeys: [await createAccessKey({ chainId: 4217, expired: true })],
+      account: TempoAccount.deserialize({
+        address,
+        keys: [],
+        owner: 'webAuthn',
+        realm: { id: 'default', name: 'Tempo' },
+      }),
+    }
+
+    const account = Signer.fromSession(config, session, {
+      chainId: 4217,
+      signer: 'fallback',
+    })
+    // Nothing listens at Tempo ID's URL, so a read of the account would reject with a network error.
+    const error = await account
+      ?.signMessage({ message: 'hello' })
+      .catch((error: unknown) => error)
+
+    expect(account?.address).toBe(address)
+    expect(error instanceof Accounts.RequestError).toMatchInlineSnapshot(
+      `false`,
+    )
+  })
+
   test('signs no message with passkeys for a threshold that only nine passkey approvals reach', async () => {
     const accounts = [1, 2].map((weight) =>
       createPasskeyAccount({ weights: [weight, 1, 1, 1, 1, 1, 1, 1, 1] }),
