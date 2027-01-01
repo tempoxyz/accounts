@@ -131,6 +131,15 @@ const pendingBytes = 3072
 const challengeLimit = 5
 
 /**
+<<<<<<< b83fe6d8ff1120e6fd932abd4130c3e264961d89
+ * How many of the newest SIWE sign-ins that a request's cookies hold one request ends in the store.
+ * The browser chooses how many cookies it sends, so an older sign-in only loses its cookie.
+ */
+const challengeCalls = 10
+
+/**
+=======
+>>>>>>> 841bc5a06273cc10f9e8e5ec36c8e279a609f84a
  * The largest body of `POST /backchannel-logout` that the route reads, in bytes. A logout token is a
  * JWT of about 1 KiB. Any server can post to the route, so the route stops at the chunk that crosses it.
  */
@@ -1271,21 +1280,38 @@ export function create(options: create.Options): create.ReturnType {
     )
     // The browser forgets an older sign-in only once it ended without a session. Otherwise its cookie
     // stays, so a sign-out still ends it, and the next challenge tries again. The new challenge exists,
+<<<<<<< b83fe6d8ff1120e6fd932abd4130c3e264961d89
+    // so a failure changes nothing else. A sign-in past the newest {@link challengeCalls} only loses
+    // its cookie, without a store call.
+    const held = challenges(request, { scope })
+    await Promise.all(
+      held.slice(0, 1 - challengeLimit).map(async (older, index) => {
+        if (index >= held.length - challengeCalls)
+=======
     // so a failure changes nothing else.
     await Promise.all(
       challenges(request, { scope })
         .slice(0, 1 - challengeLimit)
         .map(async (older) => {
+>>>>>>> 841bc5a06273cc10f9e8e5ec36c8e279a609f84a
           try {
             if (!(await operations.cancel?.({ id: older.id }))) return
           } catch {
             return
           }
+<<<<<<< b83fe6d8ff1120e6fd932abd4130c3e264961d89
+        headers.append(
+          'set-cookie',
+          BackendCookie.serialize({ name: older.name, scope }),
+        )
+      }),
+=======
           headers.append(
             'set-cookie',
             BackendCookie.serialize({ name: older.name, scope }),
           )
         }),
+>>>>>>> 841bc5a06273cc10f9e8e5ec36c8e279a609f84a
     )
     return Response.json({ message }, { headers })
   }
@@ -1466,7 +1492,12 @@ export function create(options: create.Options): create.ReturnType {
         headers.append('set-cookie', cookie)
     // Each SIWE sign-in in progress ends too, also one whose verification runs while a newer challenge
     // holds the pending cookie. The end of its ID deletes the sign-in, so a verification during or
+<<<<<<< b83fe6d8ff1120e6fd932abd4130c3e264961d89
+    // after the sign-out stores no session, also on another process that shares the store. A SIWE
+    // sign-in past the newest {@link challengeCalls} only loses its cookie.
+=======
     // after the sign-out stores no session, also on another process that shares the store.
+>>>>>>> 841bc5a06273cc10f9e8e5ec36c8e279a609f84a
     const earlier = challenges(request, { scope })
     for (const item of earlier)
       headers.append(
@@ -1486,7 +1517,13 @@ export function create(options: create.Options): create.ReturnType {
     // in the store until it expires, and the 503 reports it, also for the session of a sign-in that
     // a callback the sign-out overtook stored.
     // A concurrent callback can leave the legacy pending cookie with the session's own ID.
+<<<<<<< b83fe6d8ff1120e6fd932abd4130c3e264961d89
+    const ids = new Set(
+      [...entries, ...earlier.slice(-challengeCalls)].map((item) => item.id),
+    )
+=======
     const ids = new Set([...entries, ...earlier].map((item) => item.id))
+>>>>>>> 841bc5a06273cc10f9e8e5ec36c8e279a609f84a
     if (id) ids.add(id)
     if (challenge) ids.add(challenge)
     // A custom adapter's synchronous throw fails the end as a rejection does, so the cookies go.

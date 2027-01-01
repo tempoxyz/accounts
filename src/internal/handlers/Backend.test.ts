@@ -3041,6 +3041,89 @@ describe('fetch with siwe', () => {
     `)
   })
 
+<<<<<<< b83fe6d8ff1120e6fd932abd4130c3e264961d89
+  test('POST /siwe/challenge and POST /logout end only the newest 10 SIWE sign-ins of a request in the store, and delete the cookies of the others', async () => {
+    /** Returns the sign-ins that a request with 50 of them ends in the store, and the count of deleted cookies. */
+    async function run(path: string) {
+      const store = Store.memory()
+      const ids = new Set<string>()
+      const record = (key: string) => {
+        const id = /old-\d+/.exec(key)?.[0]
+        if (id) ids.add(id)
+      }
+      const accounts = siweInstance({
+        store: {
+          ...store,
+          async removeItem(key) {
+            record(key)
+            await store.removeItem(key)
+          },
+          async update(key, plan) {
+            record(key)
+            return store.update!(key, plan)
+          },
+        },
+      })
+      const response = await accounts.handler.fetch(
+        new Request(`${origin}/accounts/auth/${path}`, {
+          headers: {
+            cookie: Array.from(
+              { length: 50 },
+              (_, index) => `__Host-tempo-id.siwe.${index}=old-${index}`,
+            ).join('; '),
+            origin,
+          },
+          method: 'POST',
+        }),
+      )
+      return {
+        cookies: response.headers
+          .getSetCookie()
+          .filter((cookie) => /siwe\.\d+=;/.test(cookie)).length,
+        ids: [...ids].toSorted(),
+        status: response.status,
+      }
+    }
+
+    expect({
+      challenge: await run('siwe/challenge'),
+      logout: await run('logout'),
+    }).toMatchInlineSnapshot(`
+      {
+        "challenge": {
+          "cookies": 46,
+          "ids": [
+            "old-40",
+            "old-41",
+            "old-42",
+            "old-43",
+            "old-44",
+            "old-45",
+          ],
+          "status": 200,
+        },
+        "logout": {
+          "cookies": 50,
+          "ids": [
+            "old-40",
+            "old-41",
+            "old-42",
+            "old-43",
+            "old-44",
+            "old-45",
+            "old-46",
+            "old-47",
+            "old-48",
+            "old-49",
+          ],
+          "status": 204,
+        },
+      }
+    `)
+  })
+
+=======
+>>>>>>> 841bc5a06273cc10f9e8e5ec36c8e279a609f84a
   test('POST /siwe/challenge above the limit keeps the session that a verification stored, and its cookie, so POST /logout ends it, also on a store without `update`', async () => {
     /** Returns the session of the first sign-in after the challenge above the limit, and after a sign-out. */
     async function run(store: Store.Store) {
