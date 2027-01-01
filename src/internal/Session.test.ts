@@ -640,6 +640,45 @@ describe('machines.session', () => {
       `)
     })
 
+    test('counts the sign-ins with Tempo ID apart from the guest and local sessions, here and from another context', () => {
+      const guest = Session.from({
+        address: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
+        kind: 'guest',
+        publicKey: '0x04',
+        revision: 1,
+      })
+      const local = Session.from({
+        address: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
+        kind: 'local',
+        revision: 1,
+      })
+      const counts = (['adopt', 'set'] as const).map((type) => {
+        const actor = createActor(machines.session).start()
+        return [guest, local, renewed, guest].map((session) => {
+          actor.send({ session, signIn: true, type })
+          const { signIns, tempoIdSignIns } = actor.getSnapshot().context
+          return `${signIns} ${tempoIdSignIns}`
+        })
+      })
+
+      expect(counts).toMatchInlineSnapshot(`
+        [
+          [
+            "1 0",
+            "2 0",
+            "3 1",
+            "4 1",
+          ],
+          [
+            "1 0",
+            "2 0",
+            "3 1",
+            "4 1",
+          ],
+        ]
+      `)
+    })
+
     test('counts the runs that emptied the session apart from joins, and the starts of runs and the messages that arrived during them apart from both', () => {
       const actor = createActor(machines.session).start()
       const counts = () => {
@@ -1410,6 +1449,90 @@ describe('machines.session', () => {
       })
 
       expect(result).toEqual({ empty: false, kept: true, session: renewed })
+    })
+
+    describe('with sessions that hold no refresh token', () => {
+      const address = '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326'
+      const guest = Session.from({
+        address,
+        kind: 'guest',
+        publicKey: '0x04',
+        revision: 1,
+      })
+      const local = Session.from({ address, kind: 'local', revision: 1 })
+      const own = Session.from({ ...renewed, refreshToken: undefined })
+      const later = { accessToken: 'later', expiresAt: 3 }
+      const sessions = {
+        guest,
+        laterGuest: Session.from({ ...guest, revision: 2 }),
+        laterLocal: Session.from({ ...local, revision: 2 }),
+        laterOwn: Session.from({ ...own, ...later }),
+        laterRefreshable: Session.from({
+          ...own,
+          ...later,
+          refreshToken: 'r3',
+        }),
+        local,
+        none: undefined,
+        other: Session.from({ ...own, accessToken: 'other', user: other.user }),
+        own,
+        refreshable: renewed,
+      }
+
+      const results = {
+        // The store empties again.
+        emptied: { empty: true, kept: false },
+        // The stored session stays, and the sign-out sends no logout.
+        kept: { empty: false, kept: true },
+        // The stored session stays, and the sign-out can send the logout.
+        left: { empty: false, kept: false },
+      }
+
+      // The session that ended, the instance's session now, the stored session, and the result.
+      const cases = [
+        ['guest', 'none', 'guest', 'emptied'],
+        ['guest', 'none', 'laterGuest', 'left'],
+        ['guest', 'none', 'other', 'kept'],
+        ['local', 'none', 'laterLocal', 'left'],
+        ['local', 'none', 'local', 'emptied'],
+        ['local', 'none', 'other', 'kept'],
+        ['own', 'guest', 'laterOwn', 'left'],
+        ['own', 'guest', 'own', 'emptied'],
+        ['own', 'laterOwn', 'laterOwn', 'left'],
+        ['own', 'laterOwn', 'other', 'kept'],
+        ['own', 'laterOwn', 'own', 'emptied'],
+        ['own', 'none', 'laterOwn', 'left'],
+        ['own', 'none', 'laterRefreshable', 'left'],
+        ['own', 'none', 'other', 'kept'],
+        ['own', 'none', 'own', 'emptied'],
+        ['refreshable', 'guest', 'guest', 'left'],
+        ['refreshable', 'guest', 'other', 'kept'],
+        ['refreshable', 'local', 'guest', 'left'],
+        ['refreshable', 'local', 'local', 'left'],
+        ['refreshable', 'local', 'other', 'kept'],
+        ['refreshable', 'none', 'guest', 'left'],
+        ['refreshable', 'none', 'laterOwn', 'left'],
+        ['refreshable', 'none', 'local', 'left'],
+        ['refreshable', 'none', 'other', 'kept'],
+        ['refreshable', 'other', 'guest', 'left'],
+        ['refreshable', 'other', 'other', 'left'],
+      ] as const
+
+      for (const [ended, current, stored, result] of cases)
+        test(`${result}: ${stored} in the store after the end of ${ended}, with ${current} in the instance`, () => {
+          const value = machines.ending({
+            before: sessions[ended],
+            current: sessions[current],
+            failed: false,
+            local: sessions[ended],
+            stored: sessions[stored],
+          })
+
+          expect(value).toEqual({
+            ...results[result],
+            session: sessions[ended],
+          })
+        })
     })
 
     test('leaves a later sign-in in this instance, which the sign-out never ends', () => {

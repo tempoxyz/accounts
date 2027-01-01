@@ -46,6 +46,7 @@ import * as Store from './Store.js'
 import { device } from './plugins/device.js'
 import { dpop } from './plugins/dpop.js'
 import { local } from './plugins/local.js'
+import { redirect } from './plugins/redirect.js'
 import { relay } from './plugins/relay.js'
 import { viem } from './plugins/viem.js'
 import { wagmi } from './wagmi/index.js'
@@ -19057,6 +19058,230 @@ describe('signOut', () => {
           "statuses": [
             "signedOut",
           ],
+        }
+      `)
+    })
+  })
+
+  describe('a sign-in during the revocation of a sign-out with `everywhere`', () => {
+    type Kind = 'guest' | 'local' | 'tempoId'
+
+    /**
+     * Signs an instance out with `everywhere`. While the server holds the revocation, runs
+     * `options.signIns` on it in turn, then `options.others` on another instance on the store.
+     * Returns the requests of the sign-out, and the kind of the session that the store then holds. The
+     * page of `redirect.signIn` returns a code for `tempoId`, and the selection of "Continue as guest"
+     * for `guest`. The tokens of `tempoId` hold no refresh token.
+     */
+    async function run(options: {
+      others?: readonly Kind[] | undefined
+      signIns?: readonly Kind[] | undefined
+    }) {
+      const requests: string[] = []
+      const arrived = Promise.withResolvers<void>()
+      const answer = Promise.withResolvers<void>()
+      let result = ''
+      const server = Http.createServer((request, response) => {
+        request.resume()
+        response.setHeader('content-type', 'application/json')
+        if (request.url === '/oauth2/token') {
+          const claims = Base64.fromString(
+            JSON.stringify({
+              aud: 'tempo-example-web',
+              email: 'next@example.com',
+              exp: Math.floor(Date.now() / 1000) + 600,
+              iss: url,
+              sub: 'user_2',
+            }),
+            { pad: false, url: true },
+          )
+          return void response.end(
+            JSON.stringify({
+              access_token: 'access-next',
+              expires_in: 3600,
+              id_token: `e30.${claims}.e30`,
+              token_type: 'Bearer',
+            }),
+          )
+        }
+        requests.push(`${request.method} ${request.url}`)
+        if (request.url !== '/oauth2/revoke') return void response.end('{}')
+        arrived.resolve()
+        void answer.promise.then(() => response.end('{}'))
+      })
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      )
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+      const store = Store.memory()
+      await store.setItem(
+        `tempo-id:session:["${url}","tempo-example-web",1337]`,
+        {
+          state: {
+            session: Session.from({
+              accessToken: 'access-token',
+              expiresAt: Date.now() + 3_600_000,
+              refreshToken: 'refresh-token',
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          },
+          version: 0,
+        },
+      )
+      const create = () =>
+        Accounts.create({
+          chain: 1337,
+          clientId: 'tempo-example-web',
+          guest: true,
+          plugins: [
+            local(),
+            redirect({
+              open(url, options) {
+                const state = new URL(url).searchParams.get('state')
+                return Promise.resolve(
+                  `${options.redirectUri}?${result}&state=${state}`,
+                )
+              },
+            }),
+          ],
+          redirectUri: 'com.example.app:/callback',
+          store,
+          url,
+        })
+      const accounts = create()
+      const other = create()
+      const signIn = async (instance: typeof accounts, kind: Kind) => {
+        result = kind === 'guest' ? 'guest=1' : 'code=code'
+        if (kind === 'local') await instance.local.create()
+        else await instance.redirect.signIn({ accessKey: false })
+      }
+
+      try {
+        await Promise.all([accounts.session.get(), other.session.get()])
+        const signedOut = accounts.signOut({ everywhere: true })
+        await arrived.promise
+        for (const kind of options.signIns ?? []) await signIn(accounts, kind)
+        for (const kind of options.others ?? []) await signIn(other, kind)
+        answer.resolve()
+        await signedOut
+
+        const session = await create().session.get()
+        return {
+          requests,
+          session:
+            session && (Session.tempoId(session) ? 'tempoId' : session.kind),
+        }
+      } finally {
+        answer.resolve()
+        server.closeAllConnections()
+        await new Promise((resolve) => server.close(resolve))
+      }
+    }
+
+    test('sends the logout after the start of a guest session, which holds no Tempo ID session, and keeps the guest session', async () => {
+      const result = await run({ signIns: ['guest'] })
+
+      expect(result).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "POST /oauth2/revoke",
+            "POST /v1/auth/logout",
+          ],
+          "session": "guest",
+        }
+      `)
+    })
+
+    test('sends the logout after a sign-in with the `local` plugin, which holds no Tempo ID session, and keeps its session', async () => {
+      const result = await run({ signIns: ['local'] })
+
+      expect(result).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "POST /oauth2/revoke",
+            "POST /v1/auth/logout",
+          ],
+          "session": "local",
+        }
+      `)
+    })
+
+    test('sends no logout after a sign-in with Tempo ID, which holds the Tempo ID session', async () => {
+      const result = await run({ signIns: ['tempoId'] })
+
+      expect(result).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "POST /oauth2/revoke",
+          ],
+          "session": "tempoId",
+        }
+      `)
+    })
+
+    test('sends no logout after a sign-in with Tempo ID between two guest sessions, which holds the Tempo ID session', async () => {
+      const result = await run({ signIns: ['guest', 'tempoId', 'guest'] })
+
+      expect(result).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "POST /oauth2/revoke",
+          ],
+          "session": "guest",
+        }
+      `)
+    })
+
+    test("sends no logout after another instance's sign-in of another user without a refresh token, which holds the Tempo ID session", async () => {
+      const result = await run({ others: ['tempoId'] })
+
+      expect(result).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "POST /oauth2/revoke",
+          ],
+          "session": "tempoId",
+        }
+      `)
+    })
+
+    test("sends no logout after another instance's sign-in of another user without a refresh token beside a guest session here", async () => {
+      const result = await run({ others: ['tempoId'], signIns: ['guest'] })
+
+      expect(result).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "POST /oauth2/revoke",
+          ],
+          "session": "tempoId",
+        }
+      `)
+    })
+
+    test("sends the logout after the start of another instance's guest session, and keeps the guest session", async () => {
+      const result = await run({ others: ['guest'] })
+
+      expect(result).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "POST /oauth2/revoke",
+            "POST /v1/auth/logout",
+          ],
+          "session": "guest",
+        }
+      `)
+    })
+
+    test("sends the logout after another instance's sign-in with the `local` plugin, and keeps its session", async () => {
+      const result = await run({ others: ['local'] })
+
+      expect(result).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "POST /oauth2/revoke",
+            "POST /v1/auth/logout",
+          ],
+          "session": "local",
         }
       `)
     })

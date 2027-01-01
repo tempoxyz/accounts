@@ -4147,7 +4147,7 @@ export function create(options: create.Options): create.ReturnType {
     // The session empties at once, also while a refresh in another tab holds the lock.
     const { cleanup, logout } = options
     actor?.send({ cleanup, logout, type: 'signOut' })
-    const ownSignIns = actor ? context().signIns : 0
+    const ownSignIns = actor ? context().tempoIdSignIns : 0
     const deferredRotated =
       deferredSuccessors.size > 0 ? new Set(rotated.keys()) : undefined
     rotated.clear()
@@ -4406,18 +4406,19 @@ export function create(options: create.Options): create.ReturnType {
       })
       const signingOut = settle(
         signOut(revoking, {
-          // A later sign-in in this instance owns the Tempo ID session, so the sign-out then ends no
+          // A later sign-in in this instance owns the Tempo ID session, so the sign-out then sends no
           // logout. The revocations run first, and a sign-in can commit during them, so the decision
           // reads the count of sign-ins before the logout. A restore reads the session that the
-          // sign-out ends, so it counts as no sign-in. Another context's sign-in can commit during
-          // them too, and its message defers its adoption here. Only then, and only while the first
-          // read still allows a logout, the store is read again.
+          // sign-out ends, and a guest or local session starts no Tempo ID session, so each counts as
+          // no sign-in. Another context's sign-in can commit during them too, and its message defers
+          // its adoption here. Only then, and only while the first read still allows a logout, the
+          // store is read again.
           logout: async () => {
             const decide = (kept: boolean) =>
               machines.logout({
                 everywhere: options.everywhere,
                 kept,
-                signIns: actor ? context().signIns : 0,
+                signIns: actor ? context().tempoIdSignIns : 0,
                 started: ownSignIns,
               })
             if (!decide(ending.kept)) return false
@@ -5238,6 +5239,24 @@ function accessKeyIds(session: Session.Any) {
     .join()
 }
 
+/**
+ * Returns whether `session` is a saved copy of `other`: one subject's session with the same refresh
+ * token. An absent refresh token names no session, so two sessions without one compare by access
+ * token, or by revision where Tempo ID issued no tokens.
+ */
+function copies(
+  session: Session.Any,
+  options: { other: Session.Any | undefined },
+) {
+  const { other } = options
+  if (!other || !Session.same(session, other)) return false
+  if (session.refreshToken || other.refreshToken)
+    return session.refreshToken === other.refreshToken
+  return (
+    session.accessToken === other.accessToken && order(session) === order(other)
+  )
+}
+
 /** Returns the session as the store keeps it. */
 async function toSaved(
   session: Session.Any | undefined,
@@ -5641,6 +5660,10 @@ export namespace machines {
           marked: event.session ? false : context.marked,
           session: event.session,
           signIns: event.signIn ? context.signIns + 1 : context.signIns,
+          tempoIdSignIns:
+            event.signIn && event.session && Session.tempoId(event.session)
+              ? context.tempoIdSignIns + 1
+              : context.tempoIdSignIns,
           version: context.version + 1,
         }
       }),
@@ -5973,6 +5996,10 @@ export namespace machines {
           ...machines.keeps({ context, event }),
           session: event.session,
           signIns: event.signIn ? context.signIns + 1 : context.signIns,
+          tempoIdSignIns:
+            event.signIn && event.session && Session.tempoId(event.session)
+              ? context.tempoIdSignIns + 1
+              : context.tempoIdSignIns,
           version: context.version + 1,
         }
       }),
@@ -6142,6 +6169,7 @@ export namespace machines {
       signOuts: 0,
       standing: [],
       standingDelegations: [],
+      tempoIdSignIns: 0,
       version: 0,
     },
     id: 'session',
@@ -6424,6 +6452,11 @@ export namespace machines {
        * sign-out empties the list, as it empties `standing`.
        */
       standingDelegations: readonly (symbol | undefined)[]
+      /**
+       * The number of sign-ins with Tempo ID, which hold the Tempo ID session. Each also counts in
+       * `signIns`, which the start of a guest session and a sign-in of the `local` plugin count too.
+       */
+      tempoIdSignIns: number
       /** The number of completed changes. A change that began before a newer one completed is overtaken. */
       version: number
     }
@@ -6764,8 +6797,9 @@ export namespace machines {
    *   sign-in whose save the store refused.
    * - `empty`: whether the store holds the ended session's tokens, its own or later ones, and empties
    *   again, so no later load restores them.
-   * - `kept`: whether the store holds another context's later sign-in of another user. That sign-in
-   *   holds the browser's Tempo ID session, so the sign-out sends no logout, which would end it.
+   * - `kept`: whether the store holds another context's later sign-in of another user with Tempo ID.
+   *   That sign-in holds the browser's Tempo ID session, so the sign-out sends no logout, which would
+   *   end it.
    */
   export function ending(
     options: machines.ending.Options,
@@ -6796,33 +6830,27 @@ export namespace machines {
 
     // A change in this instance after the sign-out, such as a sign-in, holds a session that the
     // sign-out never ends.
-    const own = stored.refreshToken === current?.refreshToken
+    const own = copies(stored, { other: current })
     // A refresh and a chain switch keep the session's access keys, so a stored copy with other access
-    // keys is a later sign-in, such as another tab's, which stays. Any other stored copy, such as this
-    // instance's earlier one, is not the session's latest.
+    // keys is a later sign-in, such as another tab's, which stays. So is one where either session
+    // holds no refresh token, since a refresh needs one and returns the next. Any other stored copy,
+    // such as this instance's earlier one, is not the session's latest.
     const later =
       held &&
       !own &&
-      Session.subject(stored) === Session.subject(ended) &&
+      Session.same(stored, ended) &&
       accessKeyIds(stored) === accessKeyIds(ended) &&
+      !!ended.refreshToken &&
+      !!stored.refreshToken &&
       stored.refreshToken !== ended.refreshToken &&
       (order(stored) >= order(ended) ||
-        (!!ended.refreshToken &&
-          !!stored.refreshToken &&
-          successor?.(ended.refreshToken) === stored.refreshToken))
+        successor?.(ended.refreshToken) === stored.refreshToken)
     // A stored copy of the ended session's own tokens, such as one that another context saved again.
-    const stale =
-      held &&
-      !own &&
-      stored.refreshToken === ended.refreshToken &&
-      Session.subject(stored) === Session.subject(ended)
-    // A stored session of the same user can be another tab's restore of the session that ends, which
-    // the logout ends.
-    const kept =
-      !own &&
-      !later &&
-      !stale &&
-      Session.subject(stored) !== Session.subject(ended)
+    const stale = held && !own && copies(stored, { other: ended })
+    // A stored guest or local session holds no Tempo ID session, so the logout still goes out. A stored
+    // session of the same user can be another tab's restore of the session that ends, which the
+    // logout ends.
+    const kept = !own && Session.tempoId(stored) && !Session.same(stored, ended)
 
     return {
       empty: later || stale,
@@ -7431,8 +7459,9 @@ export namespace machines {
 
   /**
    * Returns whether a sign-out ends the Tempo ID session. Only a sign-out with `everywhere` does,
-   * and none after a later sign-in in this instance, or with another user's sign-in in the store.
-   * Those sign-ins hold the Tempo ID session.
+   * and none after a later sign-in with Tempo ID in this instance, or with another user's sign-in in
+   * the store. Those sign-ins hold the Tempo ID session. A guest or local session holds none, so the
+   * sign-out still ends the one of the earlier user.
    */
   export function logout(
     options: machines.logout.Options,
@@ -7449,9 +7478,9 @@ export namespace machines {
       everywhere: boolean
       /** Whether the store holds another user's later sign-in, as `ending` returns. */
       kept: boolean
-      /** The number of sign-ins in this instance now. */
+      /** The number of sign-ins with Tempo ID in this instance now. */
       signIns: number
-      /** The number of sign-ins in this instance when the sign-out emptied the session. */
+      /** The number of sign-ins with Tempo ID in this instance when the sign-out emptied the session. */
       started: number
     }
 
