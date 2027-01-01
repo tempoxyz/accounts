@@ -288,6 +288,27 @@ export function create(
     })).catch(() => undefined)
   }
 
+  /**
+   * Ends the redirect sign-in in progress under `id`. It deletes the sign-in, so a later callback
+   * redeems no code, and records when the ID ended, so a callback that another process redeems stores
+   * no session. The record also ends a sealed sign-in, which only the browser holds. It lasts as long
+   * as a sign-in can. Returns the error of a failed store call, so the caller still ends the session.
+   */
+  async function endSignIn(id: string) {
+    const endedAt = Date.now()
+    try {
+      await Promise.all([
+        store.removeItem(pendingKey(id)),
+        store.setItem(endedKey(id), endedAt, {
+          expiresAt: endedAt + pendingLifetime + fundingLifetime,
+        }),
+      ])
+      return undefined
+    } catch (error) {
+      return { error }
+    }
+  }
+
   /** Runs `write` on the index of `sid`, and returns its result. The caller holds the queue of `sid`. */
   async function rewriteIndex<result>(
     sid: string,
@@ -1032,7 +1053,7 @@ export function create(
                 throw unavailable(error)
               },
             )
-          return redeem(options.pending)
+          return redeem(options.pending, { startedAt: options.startedAt ?? 0 })
         }
         const pending = (await spending(store.getItem(pendingKey(id)))) as
           | StoredPending
@@ -1064,7 +1085,7 @@ export function create(
         // start, so the spent redirect stays spent, as a removal after the read spends it.
         if (taken.pending.state !== pending.pending.state)
           throw new PendingNotFoundError()
-        return redeem(pending.pending)
+        return redeem(pending.pending, { startedAt: pending.createdAt })
       })().finally(() => {
         if (completing.get(id) === completed) completing.delete(id)
       })
@@ -1085,8 +1106,14 @@ export function create(
           throw new PendingNotFoundError()
       }
 
-      /** Redeems the code of the callback for `pending`, and stores the session. */
-      async function redeem(pending: StoredPending['pending']) {
+      /**
+       * Redeems the code of the callback for `pending`, and stores the session. If an `end` of the ID
+       * ended the sign-in, which started at `startedAt` in milliseconds, it keeps no session.
+       */
+      async function redeem(
+        pending: StoredPending['pending'],
+        options_redeem: { startedAt: number },
+      ) {
         const authorization = await RedirectActions.handleCallback(auth, {
           pending,
           url: parsed,
@@ -1104,6 +1131,17 @@ export function create(
         // The function wraps a store's synchronous throw in the promise, so it revokes too.
         await Promise.resolve()
           .then(() => store.setItem(sessionKey(id), stored, lifetime(stored)))
+          .then(async () => {
+            // An `end` of another process during the exchange found no session. It records the end
+            // before it deletes the session, and the read follows the write of the session, so
+            // either the `end` deletes the session, or the read finds the end.
+            const endedAt = await store.getItem(endedKey(id))
+            if (
+              typeof endedAt === 'number' &&
+              endedAt >= options_redeem.startedAt
+            )
+              throw new PendingNotFoundError()
+          })
           .catch(async (error: unknown) => {
             // The callback sets no cookie for a failed write, so no request reads the session, and
             // its refresh token is revoked. A write that rejects can still have landed, so the
@@ -1161,13 +1199,21 @@ export function create(
         // No refresh or callback starts from here, and one in progress finishes first. The map entry
         // is set before the first await, so every later call shares it.
         const saved = saving.get(id)
+        // The end of the sign-in starts first, so a callback in progress finds it, and sets no cookies
+        // after a sign-out. An end for a logout token or a cutoff ends only the session that it names.
+        const signInEnded =
+          options.sid === undefined &&
+          options.issuedAt === undefined &&
+          sessionIdPattern.test(id)
+            ? endSignIn(id)
+            : undefined
         const ended = (async () => {
           await completing.get(id)?.catch(() => undefined)
           await refreshes.get(id)?.catch(() => undefined)
           await saved?.catch(() => undefined)
           // A session of another app or Tempo ID deployment on the store ends too, so a logout token
           // that unlinks its ID from the index of a shared `sid` leaves no session behind.
-          const stored = await entry(id)
+          const [stored, failure] = await Promise.all([entry(id), signInEnded])
           // Under a value that is no session ID, an entry that is no session belongs to another owner,
           // so the store keeps it.
           if (!stored && !sessionIdPattern.test(id)) return
@@ -1273,6 +1319,9 @@ export function create(
           ])
           // The session is gone, so no call sends its refresh token again.
           if (refreshToken) revoked.delete(refreshToken)
+          // The session ends first, and then the failed end of the sign-in surfaces, since its
+          // callback can still sign in.
+          if (failure) throw failure.error
           // Once the session is gone, the index of its `sid` drops its ID. An end of a logout token
           // names `sid`, and `logout` drops its IDs itself. A failed deletion keeps the entry, so a
           // logout token still finds the session.
@@ -1566,7 +1615,9 @@ export declare namespace create {
      * forged `state` or a refused code. A failed store read before the sign-in is spent throws
      * `Accounts.RequestError` `temporarily_unavailable` with status 503, and the sign-in stays in
      * progress. A failed write that spends it, which can commit before it rejects, or a later
-     * failure, such as of the session's write, rethrows the store's error.
+     * failure, such as of the session's write, rethrows the store's error. Throws
+     * {@link PendingNotFoundError}, deletes the new session, and revokes its refresh token if an
+     * `end` of `id` ran after the start, also in another process.
      */
     complete: (options: complete.Options) => Promise<BackendSession>
     /**
@@ -1575,7 +1626,9 @@ export declare namespace create {
      * deletes the session without a request. Without `sid`, then drops the session's ID from the
      * index of its `sid` if `store` has `lock` or `update`. A failed write of the index keeps the
      * entry, and the end resolves. Without `sid`, also ends the SIWE sign-in in progress under `id`,
-     * so its `save` stores no session.
+     * so its `save` stores no session. Without `sid` and `issuedAt`, also ends the redirect sign-in
+     * in progress under `id`, so its callback stores no session, also in another process. The times of
+     * the start and the end order them, so processes that share the store keep their clocks in sync.
      */
     end: (options: end.Options) => Promise<void>
     /**
@@ -1821,6 +1874,12 @@ export declare namespace complete {
      * Absent, the store holds it.
      */
     pending?: Pending.WithoutAccessKey | undefined
+    /**
+     * When the sign-in of `pending` started, in milliseconds. An `end` of the ID at that time or
+     * later ends the sign-in. Absent, as from a caller of an earlier release, any `end` of the ID in
+     * the last 20 minutes ends it.
+     */
+    startedAt?: number | undefined
     /**
      * The tag of the session's entry in the index of its `sid`, which the stored session keeps and
      * `end_unlink` returns, for a store without `indexes` that keeps the index elsewhere.
@@ -2561,6 +2620,14 @@ function withEntry(index: Index, entry: StoredEntry): Index {
       },
     ],
   }
+}
+
+/**
+ * The key of when `end` last ended the ID `id`, in milliseconds, in the store. A callback whose
+ * sign-in started earlier stores no session.
+ */
+function endedKey(id: string) {
+  return `tempo-id:ended:${id}`
 }
 
 /** The key of a redirect in progress in the store. */

@@ -961,6 +961,87 @@ describe('BackendSessions.create', () => {
     `)
   })
 
+  test('completes a redirect that starts under an ID after its end, and none that started earlier, also for a sealed one whose caller passes no start', async () => {
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      const claims = Base64.fromString(
+        JSON.stringify({
+          aud: 'https://app.example.com',
+          email: 'user@example.com',
+          exp: Math.floor(Date.now() / 1000) + 600,
+          iss: `http://127.0.0.1:${port}`,
+          sub: 'user_1',
+        }),
+        { pad: false, url: true },
+      )
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify({
+          access_token: 'access-token',
+          expires_in: 3600,
+          id_token: `e30.${claims}.signature`,
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as AddressInfo
+    const store = Store.memory()
+    const sessions = BackendSessions.create(
+      Accounts.create({
+        clientId: 'https://app.example.com',
+        redirectUri: 'https://app.example.com/callback',
+        url: `http://127.0.0.1:${port}`,
+      }).config,
+      { store },
+    )
+    const id = 'session_1'
+    /** Starts a redirect under the ID, and returns its state as the browser can hold it, and its callback. */
+    async function start() {
+      const { url } = await sessions.start({ id, par: false })
+      const { pending } = (await store.getItem(`tempo-id:pending:${id}`)) as {
+        pending: NonNullable<BackendSessions.complete.Options['pending']>
+      }
+      const state = new URL(url).searchParams.get('state')
+      return {
+        pending,
+        startedAt: Date.now(),
+        url: `https://app.example.com/callback?code=code&state=${state}`,
+      }
+    }
+    const complete = (options: Omit<BackendSessions.complete.Options, 'id'>) =>
+      sessions.complete({ ...options, id }).then(
+        (session) => session.id,
+        (error: Error) => error.name,
+      )
+
+    const first = await start()
+    await sessions.end({ id })
+    const endedAt = Date.now()
+    await expect.poll(() => Date.now() > endedAt).toBe(true)
+    const stored = await complete({ url: first.url })
+    const sealed = await complete(first)
+    const second = await start()
+    const unknown = await complete({ pending: second.pending, url: second.url })
+    const again = await start()
+
+    expect({
+      again: await complete({ url: again.url }),
+      sealed,
+      stored,
+      unknown,
+    }).toMatchInlineSnapshot(`
+      {
+        "again": "session_1",
+        "sealed": "Accounts.PendingNotFoundError",
+        "stored": "Accounts.PendingNotFoundError",
+        "unknown": "Accounts.PendingNotFoundError",
+      }
+    `)
+  })
+
   test('stores a Tempo ID session under an ID whose SIWE sign-in an end ended', async () => {
     const sessions = BackendSessions.create(
       Accounts.create({

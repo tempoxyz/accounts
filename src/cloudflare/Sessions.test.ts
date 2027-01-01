@@ -216,6 +216,78 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
     `)
   })
 
+  test('behavior: an end ends a redirect sign-in in its object, also a sealed one that the object does not hold', async () => {
+    const requests: string[] = []
+    const server = Http.createServer((request, response) => {
+      requests.push(request.url!)
+      request.resume()
+      const claims = Buffer.from(
+        JSON.stringify({
+          aud: 'app',
+          exp: Math.floor(Date.now() / 1000) + 600,
+          iss: `http://127.0.0.1:${port}`,
+          sub: 'user',
+        }),
+      ).toString('base64url')
+      response.setHeader('content-type', 'application/json')
+      response.end(
+        JSON.stringify({
+          access_token: 'access',
+          expires_in: 600,
+          id_token: `e30.${claims}.signature`,
+          refresh_token: 'refresh',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as AddressInfo
+
+    const result = await run([
+      'const signIn = async (options) => {',
+      '  const accounts = Accounts.create({',
+      "    clientId: 'app',",
+      "    clientSecret: 'secret',",
+      '    plugins: [backend({ ...options.backend, sessions: Sessions.durableObject(namespace) })],',
+      "    redirectUri: 'https://app.example.com/callback',",
+      `    url: 'http://127.0.0.1:${port}',`,
+      '  })',
+      '  const { id, sealed, url } = await accounts.backend.start({ accessKey: false, par: false })',
+      "  const state = new URL(url).searchParams.get('state')",
+      '  if (options.end) await accounts.backend.end({ id })',
+      '  return accounts.backend',
+      '    .complete({ id, sealed, url: `https://app.example.com/callback?code=1&state=${state}` })',
+      "    .then(() => 'signed in', (e) => e.name)",
+      '}',
+      "const secret = { secret: 'a-secret-of-at-least-32-characters!' }",
+      'return Response.json({',
+      '  sealed: await signIn({ backend: secret, end: true }),',
+      '  sealedKept: await signIn({ backend: secret }),',
+      '  stored: await signIn({ end: true }),',
+      '  storedKept: await signIn({}),',
+      '})',
+    ])
+
+    expect({ requests, result }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "/oauth2/token",
+          "/oauth2/revoke",
+          "/oauth2/token",
+          "/oauth2/token",
+        ],
+        "result": {
+          "sealed": "Accounts.PendingNotFoundError",
+          "sealedKept": "signed in",
+          "stored": "Accounts.PendingNotFoundError",
+          "storedKept": "signed in",
+        },
+      }
+    `)
+  })
+
   test('behavior: opens no object for a non-matching sealed callback, while consuming a matching refusal', async () => {
     const result = await run([
       "const secret = 'a-secret-of-at-least-32-characters!'",

@@ -455,6 +455,7 @@ export function sessions<env>(
       options: sessions.Call<{
         id: string
         pending: Pending.WithoutAccessKey
+        startedAt?: number | undefined
         tag?: string | undefined
         url: string
       }>,
@@ -761,6 +762,11 @@ export declare namespace sessions {
       options: Call<{
         id: string
         pending: Pending.WithoutAccessKey
+        /**
+         * When the sign-in started, in milliseconds. An `end` of the ID since then ends the sign-in.
+         * Absent, as from a Worker of an earlier release, any `end` of the ID ends it.
+         */
+        startedAt?: number | undefined
         /** The tag of the session's entry in the index of its `sid`, which `end` returns. */
         tag?: string | undefined
         url: string

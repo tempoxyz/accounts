@@ -5,6 +5,7 @@
  */
 import { PGlite } from '@electric-sql/pglite'
 import * as Http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { Base64 } from 'ox'
 import { custom } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
@@ -1990,6 +1991,231 @@ describe('fetch', () => {
     expect(
       `${callback.status} ${callback.headers.get('location')}`,
     ).toMatchInlineSnapshot(`"200 null"`)
+  })
+
+  test('POST /logout ends a sign-in of the dialog or a redirect, so a callback that arrives after it, or redeems its code during it, signs nobody in, also on another process that shares the store', async () => {
+    /**
+     * Returns the statuses of the sign-out and the callback, whether the callback set the cookies of a
+     * sign-in and left a session, and the requests to Tempo ID.
+     */
+    async function run(options: {
+      arrives: 'after' | 'before'
+      flow: 'dialog' | 'redirect'
+      process: 'other' | 'own'
+      sealed: boolean
+    }) {
+      const { arrives, flow, sealed } = options
+      const gate = Promise.withResolvers<void>()
+      const tempoId = await issuer({ token: () => gate.promise })
+      const store = Store.memory()
+      // Each instance holds operations of its own, as a replica without session affinity does.
+      const create = () =>
+        Accounts.create({
+          accessKey: false,
+          clientId: origin,
+          handler: { basePath: '/accounts' },
+          plugins: [
+            backend({
+              ...(sealed
+                ? { secret: 'a-secret-of-at-least-32-characters!' }
+                : {}),
+              store,
+            }),
+          ],
+          url: tempoId.url,
+        })
+      const own = create()
+      const signingOut = options.process === 'own' ? own : create()
+      const login = await own.handler.fetch(
+        new Request(`${origin}/accounts/auth/login`, {
+          headers: { origin },
+          method: flow === 'dialog' ? 'POST' : 'GET',
+        }),
+      )
+      const url =
+        flow === 'dialog'
+          ? ((await login.json()) as { url: string }).url
+          : login.headers.get('location')!
+      const state = new URL(url).searchParams.get('state')
+      const returned = `${origin}/accounts/auth/callback?code=code&state=${state}`
+      // The browser sent the callback before the response of the sign-out deleted its cookies.
+      const callback = () =>
+        own.handler.fetch(
+          flow === 'dialog'
+            ? new Request(`${origin}/accounts/auth/callback`, {
+                body: JSON.stringify({ url: returned }),
+                headers: { cookie: cookies(login), origin },
+                method: 'POST',
+              })
+            : new Request(returned, { headers: { cookie: cookies(login) } }),
+        )
+      const logout = () =>
+        signingOut.handler.fetch(
+          new Request(`${origin}/accounts/auth/logout`, {
+            headers: { cookie: cookies(login), origin },
+            method: 'POST',
+          }),
+        )
+
+      const redeeming = arrives === 'before' ? callback() : undefined
+      if (redeeming)
+        await expect.poll(() => tempoId.requests).toContain('/oauth2/token')
+      const ending = logout()
+      // A sign-out on the callback's own process waits for the callback, and one elsewhere ends first.
+      if (!redeeming || options.process === 'other') await ending
+      gate.resolve()
+      const response = await (redeeming ?? callback())
+      const ended = await ending
+      const id = cookies(login).match(/__Host-tempo-id\.pending=([^;]+)/)![1]!
+
+      const signsIn = response.headers
+        .getSetCookie()
+        .some((cookie) => /^__Host-tempo-id\.(?:sid|signed-out)=/.test(cookie))
+
+      return [
+        ended.status,
+        response.status,
+        signsIn ? 'cookies' : 'no cookies',
+        (await own.backend.get({ id })) ? 'session' : 'no session',
+        ...tempoId.requests,
+      ].join(', ')
+    }
+
+    const results: Record<string, string> = {}
+    for (const flow of ['dialog', 'redirect'] as const)
+      for (const sealed of [false, true])
+        for (const arrives of ['after', 'before'] as const)
+          for (const process of ['other', 'own'] as const)
+            results[
+              `${flow}, ${sealed ? 'sealed' : 'stored'}, ${arrives} the sign-out of its ${process} process`
+            ] = await run({ arrives, flow, process, sealed })
+
+    expect(results).toMatchInlineSnapshot(`
+      {
+        "dialog, sealed, after the sign-out of its other process": "204, 400, no cookies, no session, /oauth2/token, /oauth2/revoke",
+        "dialog, sealed, after the sign-out of its own process": "204, 400, no cookies, no session, /oauth2/token, /oauth2/revoke",
+        "dialog, sealed, before the sign-out of its other process": "204, 400, no cookies, no session, /oauth2/token, /oauth2/revoke",
+        "dialog, sealed, before the sign-out of its own process": "204, 400, no cookies, no session, /oauth2/token, /oauth2/revoke",
+        "dialog, stored, after the sign-out of its other process": "204, 400, no cookies, no session",
+        "dialog, stored, after the sign-out of its own process": "204, 400, no cookies, no session",
+        "dialog, stored, before the sign-out of its other process": "204, 400, no cookies, no session, /oauth2/token, /oauth2/revoke",
+        "dialog, stored, before the sign-out of its own process": "204, 400, no cookies, no session, /oauth2/token, /oauth2/revoke",
+        "redirect, sealed, after the sign-out of its other process": "204, 200, no cookies, no session, /oauth2/token, /oauth2/revoke",
+        "redirect, sealed, after the sign-out of its own process": "204, 200, no cookies, no session, /oauth2/token, /oauth2/revoke",
+        "redirect, sealed, before the sign-out of its other process": "204, 200, no cookies, no session, /oauth2/token, /oauth2/revoke",
+        "redirect, sealed, before the sign-out of its own process": "204, 200, no cookies, no session, /oauth2/token, /oauth2/revoke",
+        "redirect, stored, after the sign-out of its other process": "204, 200, no cookies, no session",
+        "redirect, stored, after the sign-out of its own process": "204, 200, no cookies, no session",
+        "redirect, stored, before the sign-out of its other process": "204, 200, no cookies, no session, /oauth2/token, /oauth2/revoke",
+        "redirect, stored, before the sign-out of its own process": "204, 200, no cookies, no session, /oauth2/token, /oauth2/revoke",
+      }
+    `)
+  })
+
+  test('POST /logout ends the session of a callback that completes on another process while the sign-out records its end', async () => {
+    const recording = Promise.withResolvers<void>()
+    const gate = Promise.withResolvers<void>()
+    const token = Promise.withResolvers<void>()
+    const tempoId = await issuer({ token: () => token.promise })
+    const memory = Store.memory()
+    const create = (store: Store.Store) =>
+      Accounts.create({
+        accessKey: false,
+        clientId: origin,
+        handler: { basePath: '/accounts' },
+        plugins: [backend({ store })],
+        url: tempoId.url,
+      })
+    const own = create(memory)
+    // The write of the end is slow, as over a network.
+    const other = create(
+      Store.from({
+        ...memory,
+        async setItem(key, value, options) {
+          if (key.startsWith('tempo-id:ended:')) {
+            recording.resolve()
+            await gate.promise
+          }
+          await memory.setItem(key, value, options)
+        },
+      }),
+    )
+    const login = await own.handler.fetch(
+      new Request(`${origin}/accounts/auth/login`, {
+        headers: { origin },
+        method: 'POST',
+      }),
+    )
+    const { url } = (await login.json()) as { url: string }
+    const state = new URL(url).searchParams.get('state')
+    const id = cookies(login).match(/__Host-tempo-id\.pending=([^;]+)/)![1]!
+
+    // The callback redeems its code while the other process starts the sign-out.
+    const redeeming = own.handler.fetch(
+      new Request(`${origin}/accounts/auth/callback`, {
+        body: JSON.stringify({
+          url: `${origin}/accounts/auth/callback?code=code&state=${state}`,
+        }),
+        headers: { cookie: cookies(login), origin },
+        method: 'POST',
+      }),
+    )
+    await expect.poll(() => tempoId.requests).toContain('/oauth2/token')
+    const ending = other.handler.fetch(
+      new Request(`${origin}/accounts/auth/logout`, {
+        headers: { cookie: cookies(login), origin },
+        method: 'POST',
+      }),
+    )
+    await recording.promise
+    token.resolve()
+    const callback = await redeeming
+    gate.resolve()
+    const logout = await ending
+
+    expect({
+      callback: callback.status,
+      logout: logout.status,
+      session: await own.backend.get({ id }),
+    }).toMatchInlineSnapshot(`
+      {
+        "callback": 200,
+        "logout": 204,
+        "session": undefined,
+      }
+    `)
+  })
+
+  test('POST /logout answers 503, and ends the session, when the store fails to end a sign-in in progress', async () => {
+    const memory = Store.memory()
+    // The store refuses the record of each end.
+    const store = Store.from({
+      ...memory,
+      setItem(key, value, options) {
+        if (key.startsWith('tempo-id:ended:'))
+          return Promise.reject(new Error('Refused write.'))
+        return memory.setItem(key, value, options)
+      },
+    })
+    const accounts = instance({ store })
+    const { id } = await accounts.backend.save({ session: session() })
+
+    const logout = await accounts.handler.fetch(
+      new Request(`${origin}/accounts/auth/logout`, {
+        headers: { cookie: `__Host-tempo-id.sid=${id}`, origin },
+        method: 'POST',
+      }),
+    )
+
+    expect({
+      logout: logout.status,
+      session: await accounts.backend.get({ id }),
+    }).toMatchInlineSnapshot(`
+      {
+        "logout": 503,
+        "session": undefined,
+      }
+    `)
   })
 
   test('POST /logout ends the active session, deletes the cookies, and answers 503 when revocation of a pending session fails', async () => {
@@ -5298,6 +5524,51 @@ function instance(
     plugins: [backend({ store: store ?? Store.memory() })],
     url: 'http://127.0.0.1:9',
   })
+}
+
+/**
+ * Starts a local Tempo ID until the test ends, which redeems each code once `options.token` resolves,
+ * and accepts each revocation. Returns its URL, and the path of each request that it received.
+ */
+async function issuer(
+  options: { token?: (() => Promise<void>) | undefined } = {},
+) {
+  const requests: string[] = []
+  const server = Http.createServer((request, response) => {
+    requests.push(request.url!)
+    request.resume()
+    if (request.url === '/oauth2/revoke') {
+      response.end('{}')
+      return
+    }
+    const claims = Base64.fromString(
+      JSON.stringify({
+        aud: origin,
+        email: 'user@example.com',
+        exp: Math.floor(Date.now() / 1000) + 600,
+        iss: url,
+        sub: 'user_1',
+      }),
+      { pad: false, url: true },
+    )
+    void (options.token?.() ?? Promise.resolve()).then(() => {
+      response.setHeader('content-type', 'application/json')
+      response.end(
+        JSON.stringify({
+          access_token: 'access-token',
+          expires_in: 600,
+          id_token: `e30.${claims}.signature`,
+          refresh_token: 'refresh-token',
+        }),
+      )
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  onTestFinished(
+    () => new Promise<void>((resolve) => server.close(() => resolve())),
+  )
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  return { requests, url }
 }
 
 /** Returns an instance whose routes sit under `/console/auth`, with the cookies of `cookie`. */

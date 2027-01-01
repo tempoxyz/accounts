@@ -260,8 +260,10 @@ export function backend(options: backend.Options) {
         /**
          * Revokes the session's refresh token at Tempo ID's `POST /oauth2/revoke`, then deletes the
          * session. A refresh or a `complete` in progress finishes first, so `end` revokes the token
-         * that it stored. A SIWE session holds no refresh token, so `end` deletes it without a
-         * request. With a `store` that has `lock` or `update`, or with `Sessions.durableObject`, `end`
+         * that it stored. `end` also ends the sign-in in progress under `id`, so a callback that
+         * arrives later, or that another process redeems, stores no session. A SIWE session holds no
+         * refresh token, so `end` deletes it without a request. With a `store` that has `lock` or
+         * `update`, or with `Sessions.durableObject`, `end`
          * also removes the session ID from the index of its `sid`, so a session without an expiry
          * leaves no entry. A failed write of the index keeps the entry, which a logout token drops, and `end` still resolves. With
          * `revoke: false`, `end` deletes the session without a request. Use it for a session that
@@ -918,11 +920,13 @@ export function backend(options: backend.Options) {
           ? localSessions.complete({
               id,
               pending: opened.pending,
+              startedAt: opened.createdAt,
               url: parsed,
             })
           : sessions.complete({
               id,
               pending: opened.pending,
+              startedAt: opened.createdAt,
               tag,
               url: parsed.href,
             })
@@ -1109,9 +1113,9 @@ export declare namespace backend {
          * Where the sessions and the redirects in progress live, unserialized, such as
          * `Store.postgres` or `Store.redis`. Keep it on the server, since each value holds an
          * access key's private key and a refresh token. Each key starts with `tempo-id:session:`,
-         * `tempo-id:pending:`, `tempo-id:sid:` for the index of a `sid`, `tempo-id:logout:` for the
-         * logout of a `sid`, or, with the `siwe`
-         * plugin, `tempo-id:challenge:` or `tempo-id:approval:`. A session ID holds only `A-Z`,
+         * `tempo-id:pending:`, `tempo-id:ended:` for 20 minutes after the end of a session ID,
+         * `tempo-id:sid:` for the index of a `sid`, `tempo-id:logout:` for the logout of a `sid`,
+         * or, with the `siwe` plugin, `tempo-id:challenge:` or `tempo-id:approval:`. A session ID holds only `A-Z`,
          * `a-z`, `0-9`, `-`, and `_`, so no session's key names the session of an instance that
          * shares the store, whose keys start with `tempo-id:session:[`. A session that an earlier
          * release stored under another `id` still reads and ends. A Tempo ID session records the
@@ -1205,19 +1209,26 @@ export declare namespace backend {
   type Sessions = {
     /**
      * Redeems the callback of the session's redirect, and stores the session. With `secret`, a
-     * sealed sign-in passes its opened state as `pending`, in place of the store's.
+     * sealed sign-in passes its opened state as `pending`, in place of the store's. Throws
+     * `Accounts.PendingNotFoundError` for a sign-in that an `end` of the ID ended.
      */
     complete: (
       options: Omit<complete.Parameters, 'sealed'> & {
         /** The opened state of a sealed sign-in. Absent, the store holds the sign-in in progress. */
         pending?: Pending.WithoutAccessKey | undefined
+        /**
+         * When a sealed sign-in started, in milliseconds, so an `end` of the ID since then ends it.
+         * Absent, the store holds the start.
+         */
+        startedAt?: number | undefined
         /** The tag that the `link` of the sign-in gives the session's entry in the index of its `sid`. */
         tag?: string | undefined
       },
     ) => Promise<Session.TempoId>
     /**
-     * Revokes the session's refresh token, then deletes the session, or only deletes it. Also ends a
-     * SIWE sign-in in progress under the ID, so its `save` stores no session.
+     * Revokes the session's refresh token, then deletes the session, or only deletes it. Also ends
+     * the sign-in in progress under the ID, so the `save` of a SIWE sign-in and the `complete` of a
+     * redirect store no session.
      */
     end: (options: end.Parameters) => Promise<void>
     /** Returns the session, after a refresh if necessary, or `undefined` without one. */
