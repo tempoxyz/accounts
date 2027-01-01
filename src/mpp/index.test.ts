@@ -595,6 +595,212 @@ describe('mpp', () => {
     `)
   })
 
+  test.each(['error', 'result'] as const)(
+    "signs the proof that an MCP tool asks for in its %s, for a realm of the caller's `trustedTempoProofRealms` alone",
+    async (answer) => {
+      const tool = proofTool({ answer })
+      const payer = instance().mpp({ session: session({ expiry: 3600 }) })
+      const call = (realms?: readonly string[]) =>
+        payer
+          .mcp(tool.client, { trustedTempoProofRealms: realms })
+          .callTool({ arguments: {}, name: 'whoami' })
+          .then(
+            (result) => result.content,
+            (error: Error) => error.message,
+          )
+
+      expect(await call(['mcp.test'])).toMatchInlineSnapshot(`
+        [
+          {
+            "text": "proven",
+            "type": "text",
+          },
+        ]
+      `)
+      expect(tool.credentials).toMatchInlineSnapshot(`
+        [
+          {
+            "realm": "mcp.test",
+            "type": "proof",
+          },
+        ]
+      `)
+
+      expect([await call(), await call(['other.test'])]).toMatchInlineSnapshot(`
+        [
+          "Refusing to sign Tempo proof for untrusted realm "mcp.test". Add it to \`trustedTempoProofRealms\` if this server is expected to issue it.",
+          "Refusing to sign Tempo proof for untrusted realm "mcp.test". Add it to \`trustedTempoProofRealms\` if this server is expected to issue it.",
+        ]
+      `)
+      expect(tool.credentials.length).toMatchInlineSnapshot(`1`)
+    },
+  )
+
+  test('rejects an MCP tool call with Accounts.AccessKeyRequiredError once the tool refuses a proof and the chain holds the access key revoked', async () => {
+    const call = async (options: {
+      answer: 'error' | 'result'
+      revoked: boolean
+    }) => {
+      const { methods, transport } = keychain({ revoked: options.revoked })
+      const tool = proofTool({ answer: options.answer, refuses: true })
+      const outcome = await instance({ transport })
+        .mpp({ session: session({ expiry: 3600 }) })
+        .mcp(tool.client, { trustedTempoProofRealms: ['mcp.test'] })
+        .callTool({ arguments: {}, name: 'whoami' })
+        .then(
+          (result) => (result.isError ? 'refusal' : 'result'),
+          (error: Error) =>
+            error instanceof Accounts.AccessKeyRequiredError
+              ? error.name
+              : error.message,
+        )
+      return { methods, outcome }
+    }
+
+    expect(
+      await Promise.all([
+        call({ answer: 'error', revoked: true }),
+        call({ answer: 'result', revoked: true }),
+        call({ answer: 'error', revoked: false }),
+        call({ answer: 'result', revoked: false }),
+      ]),
+    ).toMatchInlineSnapshot(`
+      [
+        {
+          "methods": [
+            "eth_call",
+          ],
+          "outcome": "Accounts.AccessKeyRequiredError",
+        },
+        {
+          "methods": [
+            "eth_call",
+          ],
+          "outcome": "Accounts.AccessKeyRequiredError",
+        },
+        {
+          "methods": [
+            "eth_call",
+          ],
+          "outcome": "Payment Required",
+        },
+        {
+          "methods": [
+            "eth_call",
+          ],
+          "outcome": "refusal",
+        },
+      ]
+    `)
+  })
+
+  test("signs a proof for a realm that is not the endpoint's hostname only from the origin that `trustedTempoProofRealms` names, over the plugin's", async () => {
+    const challenge = Challenge.fromMethod(Methods.charge, {
+      id: 'proof',
+      realm: 'MPP Payment',
+      request: {
+        amount: '0',
+        chainId: 42431,
+        currency: '0x20c0000000000000000000000000000000000000',
+        decimals: 6,
+        recipient: '0x00000000000000000000000000000000000000aa',
+      },
+    })
+    const fetch = ((input: RequestInfo | URL, init?: RequestInit) =>
+      Promise.resolve(
+        new Request(input, init).headers.has('authorization')
+          ? new Response('proven')
+          : new Response(null, {
+              headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+              status: 402,
+            }),
+      )) as typeof globalThis.fetch
+    const fixed = session({ expiry: 3600 })
+    const accounts = instance({
+      fetch,
+      trustedTempoProofRealms: { 'https://api.test': 'MPP Payment' },
+    })
+    const send = (url: string, overrides: mpp.Overrides = {}) =>
+      accounts
+        .mpp({ session: fixed, ...overrides })
+        .fetch(url)
+        .then(
+          (response) => response.text(),
+          (error: Error) => error.message,
+        )
+
+    expect({
+      override: await send('https://other.test/proof', {
+        trustedTempoProofRealms: { 'https://other.test': 'MPP Payment' },
+      }),
+      plugin: await send('https://api.test/proof'),
+      replaced: await send('https://api.test/proof', {
+        trustedTempoProofRealms: {},
+      }),
+      unnamed: await send('https://other.test/proof'),
+    }).toMatchInlineSnapshot(`
+      {
+        "override": "proven",
+        "plugin": "proven",
+        "replaced": "Refusing to sign Tempo proof for realm "MPP Payment" from https://api.test. Pin the realm to this origin with \`trustedTempoProofRealms\` if this server is expected to issue it.",
+        "unnamed": "Refusing to sign Tempo proof for realm "MPP Payment" from https://other.test. Pin the realm to this origin with \`trustedTempoProofRealms\` if this server is expected to issue it.",
+      }
+    `)
+  })
+
+  test("opens a session for a realm of the payer's `trustedTempoProofRealms`, and none for another realm", async () => {
+    const challenge = Challenge.fromMethod(Methods.session, {
+      id: 'realm',
+      realm: 'MPP Payment',
+      request: {
+        amount: '0.01',
+        chainId: 42431,
+        currency: '0x20c0000000000000000000000000000000000000',
+        decimals: 6,
+        recipient: '0x00000000000000000000000000000000000000aa',
+        sessionProtocol: 'v2',
+        suggestedDeposit: '0.05',
+        unitType: 'request',
+      },
+    })
+    const open = async (trustedTempoProofRealms?: Record<string, string>) => {
+      const methods = new Set<string>()
+      await instance({
+        fetch: () =>
+          Promise.resolve(
+            new Response(null, {
+              headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+              status: 402,
+            }),
+          ),
+        transport: custom(
+          {
+            request: (args: { method: string }) => {
+              methods.add(args.method)
+              return Promise.reject(new Error('The node does not answer.'))
+            },
+          },
+          { retryCount: 0 },
+        ),
+      })
+        .mpp({ session: session({ expiry: 3600 }), trustedTempoProofRealms })
+        .session()
+        .fetch('https://api.test/paid')
+        .catch(() => undefined)
+      return methods.has('eth_fillTransaction')
+    }
+
+    expect({
+      trusted: await open({ 'https://api.test': 'MPP Payment' }),
+      untrusted: await open(),
+    }).toMatchInlineSnapshot(`
+      {
+        "trusted": true,
+        "untrusted": false,
+      }
+    `)
+  })
+
   test.each(['fixed', 'instance'] as const)(
     'refuses a request of a session manager of the %s session with Accounts.AccessKeyRequiredError once the chain holds its access key revoked',
     async (kind) => {
@@ -10645,6 +10851,8 @@ function instance(
     store?: Store.Store | undefined
     /** The transport of the chain's clients. Defaults to one to the URL where nothing listens. */
     transport?: Transport | undefined
+    /** The plugin's realms by origin. Absent, the plugin trusts only each endpoint's hostname. */
+    trustedTempoProofRealms?: mpp.Settings['trustedTempoProofRealms']
   } = {},
 ) {
   return Accounts.create({
@@ -10659,6 +10867,7 @@ function instance(
         fetch: options.fetch,
         identity: options.identity,
         resolveAccount: options.resolveAccount,
+        trustedTempoProofRealms: options.trustedTempoProofRealms,
       }),
       renew(),
     ],
@@ -11124,6 +11333,58 @@ function keychain(options: {
       }),
     )
   return { fetch, methods, transport }
+}
+
+/**
+ * Returns an MCP client whose tool asks for a proof of realm `mcp.test`, and answers a call with one,
+ * or with `options.refuses` asks for it again. `credentials` records the type and the realm of each
+ * proof that the tool received.
+ */
+function proofTool(options: {
+  /** Whether the tool asks for the proof in an error or in the metadata of its result. */
+  answer: 'error' | 'result'
+  /** Whether the tool refuses each proof. Defaults to `false`. */
+  refuses?: boolean | undefined
+}) {
+  const challenge = Challenge.fromMethod(Methods.charge, {
+    id: 'proof',
+    realm: 'mcp.test',
+    request: {
+      amount: '0',
+      chainId: 42431,
+      currency: '0x20c0000000000000000000000000000000000000',
+      decimals: 6,
+      recipient: '0x00000000000000000000000000000000000000aa',
+    },
+  })
+  const credentials: { realm: string; type: string }[] = []
+  const client = {
+    callTool: (params: { _meta?: Record<string, unknown> | undefined }) => {
+      const credential = params._meta?.['org.paymentauth/credential'] as
+        | Credential.Credential<{ type: string }>
+        | undefined
+      if (credential)
+        credentials.push({
+          realm: credential.challenge.realm,
+          type: credential.payload.type,
+        })
+      if (credential && !options.refuses)
+        return Promise.resolve({
+          content: [{ text: 'proven', type: 'text' as const }],
+        })
+      const data = { challenges: [challenge] }
+      if (options.answer === 'error')
+        return Promise.reject(
+          Object.assign(new Error('Payment Required'), { code: -32042, data }),
+        )
+      return Promise.resolve({
+        _meta: { 'org.paymentauth/payment-required': data },
+        content: [],
+        isError: true,
+      })
+    },
+  }
+  return { client, credentials }
 }
 
 /**

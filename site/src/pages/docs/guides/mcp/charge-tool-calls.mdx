@@ -562,6 +562,61 @@ export const accounts = Accounts.create({
 })
 ```
 
+### Prove the account
+
+A tool that charges zero asks for a signature that proves the account, and moves nothing. <SourceLink name="mpp.callTool.trustedTempoProofRealms" path="src/mpp/index.ts">`trustedTempoProofRealms`</SourceLink> names the realm of the server, which is the `realm` of its `Mppx.create`. Without it, the access key signs no proof, since an MCP server could relay the challenge of another server.
+
+:::code-group
+
+```ts [agent.ts]
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+import { accounts } from './tempo.config.js'
+
+const client = new Client({ name: 'agent', version: '1.0.0' })
+await client.connect(
+  new StreamableHTTPClientTransport(new URL('https://mcp.example.com/mcp'), {
+    fetch: (input, init) => accounts.session.fetch({ init, url: input }),
+  }),
+)
+
+const result = await accounts
+  .mpp()
+  .mcp(client, { trustedTempoProofRealms: ['mcp.example.com'] }) // [!code hl]
+  .callTool({ arguments: {}, name: 'history' })
+console.log(result.content)
+```
+
+```ts [tempo.config.ts]
+import { Accounts } from 'accounts'
+import { mpp } from 'accounts/mpp'
+import { device } from 'accounts/plugins'
+
+export const accounts = Accounts.create({
+  // Each sign-in requests an access key that spends up to 1 OUSD for a day.
+  accessKey: () => ({
+    expiry: '1d',
+    limits: [{ limit: '1', token: 'ousd' }],
+  }),
+  chain: 'testnet',
+  clientId: 'cli:mcp-example',
+  plugins: [
+    device({
+      onCode: (code) =>
+        console.log(
+          `Open ${code.verificationUriComplete} and confirm the code ${code.userCode}.`,
+        ),
+    }),
+    mpp(),
+  ],
+  resource: 'https://mcp.example.com/mcp',
+})
+```
+
+:::
+
+The server verifies the proof against the access keys that the chain holds, so the proof needs an earlier payment of the access key. If the chain holds the access key revoked, the call throws <SourceLink name="AccessKeyRequiredError" path="src/Accounts.ts">`Accounts.AccessKeyRequiredError`</SourceLink>.
+
 ## Next steps
 
 <Cards>

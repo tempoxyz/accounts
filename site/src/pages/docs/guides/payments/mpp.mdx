@@ -353,6 +353,33 @@ The ID token carries the user's email address when the sign-in requests the emai
 
 Each request, with its paid retry, sends tokens only for the resource that it started with. After a sign-in for another resource, the next call of <SourceLink name="mpp.fetch" path="src/mpp/index.ts">`accounts.fetch`</SourceLink> sends the new tokens.
 
+### Trust a realm
+
+An endpoint that charges zero asks for a signature that proves the account. The payer signs it only if the challenge's realm is the hostname of the endpoint. If the endpoint names another realm, such as behind a custom domain, <SourceLink name="mpp.trustedTempoProofRealms" path="src/mpp/index.ts">`trustedTempoProofRealms`</SourceLink> pins that realm to the endpoint's origin. It also applies to a [payment session](/docs/guides/sessions/mpp).
+
+```ts [tempo.config.ts]
+import { Accounts } from 'accounts'
+import { mpp } from 'accounts/mpp'
+import { react } from 'accounts/react'
+
+export const accounts = Accounts.create({
+  // Each sign-in requests an access key that spends up to 1 OUSD for a day.
+  accessKey: () => ({
+    expiry: '1d',
+    limits: [{ limit: '1', token: 'ousd' }],
+  }),
+  chain: 'testnet',
+  plugins: [
+    // [!code hl:start]
+    mpp({
+      trustedTempoProofRealms: { 'https://api.example.com': 'Example API' },
+    }),
+    // [!code hl:end]
+    react(),
+  ],
+})
+```
+
 ### Attribute each payment
 
 <SourceLink name="mpp.clientId" path="src/mpp/index.ts">`clientId`</SourceLink> names the app. Each charge's transfer memo then carries its fingerprint, so an endpoint attributes the payment to the app.
