@@ -1349,7 +1349,8 @@ export type Accounts<
      * A session whose every access key expired throws {@link SignedOutError} before any request, as
      * its `viem` client and `mpp` payer do. A session without a live access key on the payment's
      * chain otherwise throws {@link AccessKeyRequiredError} before any request. Both apply also with
-     * `account`. An `account` other than
+     * `account`. An access key that expires during the payment throws the same error, and the node
+     * receives no transaction. An `account` other than
      * that access key's account throws {@link RequestError} with the reason `invalid_field` and the
      * field `account`. Outside a page, a payment of a `token` that the chain does not list, which no
      * plugin sent, throws {@link RequestError} with the reason `invalid_field` and the field `token`.
