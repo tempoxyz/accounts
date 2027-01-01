@@ -499,9 +499,16 @@ export function redirect(options: redirect.Options = {}) {
          *     [`unsupported_call`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#unsupported_call).
          *     A refused `resource` has the `reason`
          *     [`invalid_target`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#invalid_target),
+         *     a refused `scope`
+         *     [`invalid_scope`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#invalid_scope),
          *     and another refused field, such as a `challenge` above 1,024 characters,
          *     [`invalid_field`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#invalid_field),
-         *     both with the `field`.
+         *     each with the `field`. An app that requires pushed requests, whose plugin sets no
+         *     `par`, has
+         *     [`pushed_authorization_required`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#pushed_authorization_required).
+         *     A request above 8,192 characters, such as for an access key with many scopes, has
+         *     [`body_too_large`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#body_too_large),
+         *     with `meta.maximum`.
          *   - With `open`, with `server_error`, status 0, and `signedIn`, when the code exchange
          *     receives no response and body within 25 seconds, such as offline. Start the sign-in again.
          *   - With `open`, with `invalid_grant`, when the code was already redeemed, expired, or

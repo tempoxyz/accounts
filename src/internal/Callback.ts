@@ -52,6 +52,12 @@ const organizationRefusals = [
 const organizationId = /\borg_[0-9A-Za-z]{24}\b/
 
 /**
+ * The start of the `error_description` of an `invalid_request` callback for an app that requires pushed
+ * requests, whose request carries an access key in its URL.
+ */
+const pushRefusal = 'Pushed authorization request required: '
+
+/**
  * The start of the `error_description` of a `temporarily_unavailable` callback, which Tempo ID's page
  * returns without a `reason` when its redemption of the code exceeds a rate limit.
  */
@@ -62,6 +68,13 @@ const rateLimitRefusal = 'Too many token requests: '
  * ID refuses, which names the field.
  */
 const fieldRefusal = /^Invalid request\. `([^`]+)`: /
+
+/**
+ * The start of the `error_description` of an `invalid_request` callback for a request that exceeds the
+ * size of a page's query, which names the maximum in characters.
+ */
+const sizeRefusal =
+  /^Invalid authorization request: the page query exceeds the (\d+)-character maximum\. /
 
 /** The default port of each web scheme, which a WHATWG `URL` leaves out of the host. */
 const webPorts: Record<string, string> = { http: ':80', https: ':443' }
@@ -380,6 +393,9 @@ export function error(url: URL, options: error.Options) {
  * | `access_denied`                 | A refusal for an organization    | As {@link organizationRefusal} reads |
  * | `invalid_authorization_details` | A refusal of an access key       | As {@link accessKeyRefusals} lists   |
  * | `invalid_request`               | Names a refused request field    | `invalid_field`                      |
+ * | `invalid_request`               | Names the maximum of the request | `body_too_large`                     |
+ * | `invalid_request`               | An access key outside a push     | `pushed_authorization_required`      |
+ * | `invalid_scope`                 | Any                              | `invalid_scope`                      |
  * | `invalid_target`                | Any                              | `invalid_target`                     |
  * | `temporarily_unavailable`       | A refused redemption of its page | `rate_limited`                       |
  */
@@ -395,10 +411,20 @@ function refusal(
     return refused ? { field: refused.field, reason: refused.reason } : {}
   }
   if (code === 'invalid_request') {
+    if (description?.startsWith(pushRefusal))
+      return {
+        field: 'key_authorization',
+        reason: 'pushed_authorization_required',
+      }
+    const maximum = sizeRefusal.exec(description ?? '')?.[1]
+    if (maximum)
+      return { meta: { maximum: Number(maximum) }, reason: 'body_too_large' }
     const field = fieldRefusal.exec(description ?? '')?.[1]
     // The backend's handler reads the `field` `state` as a callback of another sign-in.
     return field && field !== 'state' ? { field, reason: 'invalid_field' } : {}
   }
+  if (code === 'invalid_scope')
+    return { field: 'scope', reason: 'invalid_scope' }
   if (code === 'invalid_target')
     return { field: 'resource', reason: 'invalid_target' }
   if (
