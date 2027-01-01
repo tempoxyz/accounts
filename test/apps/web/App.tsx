@@ -304,6 +304,8 @@ export function plugins() {
             () => reject(new Error('The app authorized no session.')),
             { once: true },
           )
+          // A spec changes the session only once the authorization runs.
+          document.documentElement.dataset.reauthorize = 'running'
         })
     if (reauthorize === 'reject') return () => Promise.reject()
     if (reauthorize === 'reject-function') return () => Promise.reject(String)

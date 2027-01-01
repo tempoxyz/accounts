@@ -131,6 +131,9 @@ test.describe('session', () => {
     page,
   }) => {
     await page.goto(`${url}?reauthorize=late`)
+    await expect(page.locator('html[data-reauthorize="running"]')).toHaveCount(
+      1,
+    )
     await expect(page.locator('#status')).toHaveText('pending')
 
     await test.step('signs in while the authorization runs', async () => {
@@ -153,6 +156,9 @@ test.describe('session', () => {
     page,
   }) => {
     await page.goto(`${url}?reauthorize=late`)
+    await expect(page.locator('html[data-reauthorize="running"]')).toHaveCount(
+      1,
+    )
     await expect(page.locator('#status')).toHaveText('pending')
 
     await test.step('signs out while the authorization runs', async () => {
