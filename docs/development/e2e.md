@@ -325,6 +325,7 @@ The page's query sets the options that a spec varies. Tempo ID matches a redirec
 | `plugin=1`         | On `/wagmi/`, the config is `accounts.wagmi` of the page's own instance         |
 | `preload=0`        | On `/`, the page loads no frame before a sign-in                                |
 | `reauthorize=0`    | `useSession` authorizes no Tempo ID session of the browser at a mount           |
+| `reauthorize=late` | The app's authorization rejects at the window's `test-app-web:reauthorize`      |
 | `resource`         | The registered resource that the tokens of "Sign in" are for                    |
 | `retry=0`          | The Viem client shows no screen for a refused transaction, and rejects the call |
 | `scope`            | The scopes beyond the instance's that the tokens of "Sign in" hold              |

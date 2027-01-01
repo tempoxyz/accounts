@@ -28,6 +28,7 @@
  * | `message`          | The message that each "Sign a message" control signs                            |
  * | `reauthorize=0`    | `useSession` authorizes no Tempo ID session of the browser at a mount           |
  * | `reauthorize=1`    | `useSession` authorizes the Tempo ID session at a mount, also on a local store  |
+ * | `reauthorize=late` | The app's authorization rejects at the event `test-app-web:reauthorize`         |
  * | `reauthorize=reject` | The app rejects the authorization without a reason                              |
  * | `reauthorize=reject-function` | The app rejects the authorization with a function                     |
  * | `resource`         | The registered resource that the tokens of the "Sign in" control are for        |
@@ -295,6 +296,17 @@ export function plugins() {
   const reauthorize = query.get('reauthorize')
   const reauthorizeOnMount = (() => {
     if (reauthorize === null) return undefined
+    if (reauthorize === 'late')
+      return () =>
+        new Promise<undefined>((_, reject) => {
+          window.addEventListener(
+            'test-app-web:reauthorize',
+            () => reject(new Error('The app authorized no session.')),
+            { once: true },
+          )
+          // A spec changes the session only once the authorization runs.
+          document.documentElement.dataset.reauthorize = 'running'
+        })
     if (reauthorize === 'reject') return () => Promise.reject()
     if (reauthorize === 'reject-function') return () => Promise.reject(String)
     return reauthorize !== '0'

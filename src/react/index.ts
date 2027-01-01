@@ -85,6 +85,23 @@ export function react(options: react.Options = {}) {
         !ClientId.thirdParty(instance.config.clientId) &&
         !instance.config.store?.local
 
+      const custom = options.reauthorizeOnMount
+      // An authorization that the app sets can fail after a sign-in or a sign-out completed, which
+      // the status already shows, so the restore then drops the app's error. The change only reads
+      // the order, since its `fail` ends the session for a refusal with `signedIn`.
+      const reauthorizeOnMount =
+        typeof custom === 'function'
+          ? async () => {
+              const change = context.session.change({ restore: true })
+              try {
+                return await custom()
+              } catch (error) {
+                if (change.overtaken()) return undefined
+                throw error
+              }
+            }
+          : custom
+
       // The machine decides whether a mount authorizes, and shares one restore between the mounts
       // that arrive while it runs. It skips the authorization only for a page that the plugin's own
       // authorization found signed out, so it moves no signed-out page back to `pending`, which
@@ -114,7 +131,7 @@ export function react(options: react.Options = {}) {
                     const { upgradeAvailable: _, ...session } = result
                     return session
                   }
-                : options.reauthorizeOnMount
+                : reauthorizeOnMount
               // A check authorizes nothing, so it reads the store again, which holds a sign-in of
               // another tab since the decline.
               if (!args.input.reauthorize)
@@ -178,7 +195,8 @@ export function react(options: react.Options = {}) {
          * that calls it renders the same status.
          *
          * A sign-out or a newer sign-in that overtakes the first render's restore throws nothing,
-         * since the status already shows it.
+         * since the status already shows it. If either completes while a function
+         * `reauthorizeOnMount` runs, a failure of that function throws nothing too.
          *
          * @throws {Accounts.RequestError} To the error boundary, when the restore fails, such as
          *   for a refused redirect callback, as the `redirect` plugin lists. Also when an
@@ -234,7 +252,7 @@ export declare namespace react {
      * that the user dismissed, `redirect_refused` for a `url` that redirects, or
      * `interaction_required` for an instance with `resource`, it authorizes
      * nothing until the status changes. A failure of an authorization that the app sets throws to
-     * the error boundary.
+     * the error boundary, unless a sign-in or a sign-out completed during it.
      */
     reauthorizeOnMount?: Core.getSession.Parameters['reauthorize']
   }
