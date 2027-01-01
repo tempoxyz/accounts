@@ -7198,6 +7198,59 @@ describe('create', () => {
     await expect.poll(() => revoked).toEqual(['refresh-0'])
   })
 
+  for (const [user, id] of [
+    ['the same user', 'user_1'],
+    ['another user', 'user_2'],
+  ] as const)
+    for (const source of ['message', 'reload'] as const)
+      test(`adopts a later sign-in of ${user} from a ${source}, after a failed save and another instance's sign-out`, async () => {
+        const { first, refused, second, session } = await failedSave({
+          connected: source === 'message',
+        })
+        const read = async () => {
+          if (source === 'reload') await first.reload()
+          return first.get()?.refreshToken
+        }
+
+        await second.signOut()
+        await expect.poll(read).toBeUndefined()
+        await second.change({ signIn: true }).commit(session(id, 'next'))
+        await expect.poll(read).toBe('refresh-next')
+
+        expect(first.get()?.user?.id).toBe(id)
+        expect(refused).toMatchInlineSnapshot(`[Error: The store is full.]`)
+      })
+
+  test("revokes the refresh token of a failed save at the adoption of another instance's sign-out", async () => {
+    const { first, revoked, second } = await failedSave()
+
+    await second.signOut()
+    await first.reload()
+    // The revocation runs in the background, under the lock.
+    await expect.poll(() => revoked.length).toBe(2)
+    await first.signOut()
+
+    expect(revoked).toMatchInlineSnapshot(`
+      [
+        "refresh-first",
+        "refresh-refreshed",
+      ]
+    `)
+  })
+
+  test("keeps another instance's sign-in in the store at an empty change, after a failed save and the adoption of a sign-out", async () => {
+    const { first, second, session } = await failedSave()
+    await second.signOut()
+    await first.reload()
+    await second.change({ signIn: true }).commit(session('user_2', 'next'))
+
+    await first.change({ restore: true }).commit(undefined)
+
+    expect((await second.reload())?.refreshToken).toMatchInlineSnapshot(
+      `"refresh-next"`,
+    )
+  })
+
   for (const everywhere of [false, true])
     test(`revokes the refresh token that a sign-in replaced when a sign-out${everywhere ? ' with "everywhere"' : ''} empties the store before the revocation reads it`, async () => {
       const requests: string[] = []
@@ -7488,6 +7541,61 @@ describe('create', () => {
       expect(revoked.sort()).toEqual(expected)
     })
 })
+
+/**
+ * Returns two instances on one store, which both hold the session of `user_1`. The store then refused
+ * the save of a refresh of `first` with the error `refused`. Without `connected`, the instances send
+ * each other no message, as in two processes. `revoked` holds each refresh token that they revoke.
+ */
+async function failedSave(options: { connected?: boolean | undefined } = {}) {
+  const name = 'tempo-id:session'
+  const memory = Store.memory()
+  const backing = options.connected
+    ? memory
+    : Store.from({ ...memory, connect: undefined })
+  const revoked: string[] = []
+  let full = false
+  const make = (store: Store.Store) =>
+    create({
+      chainId: () => 1337,
+      enabled: true,
+      name,
+      signOut: async (session, options) => {
+        if (!session?.refreshToken) return
+        revoked.push(session.refreshToken)
+        await options?.onRevoked?.()
+      },
+      store,
+    })
+  const first = make(
+    Store.from({
+      ...backing,
+      async setItem(key, value) {
+        if (full && key === name) throw new Error('The store is full.')
+        await backing.setItem(key, value)
+      },
+    }),
+  )
+  const second = make(backing)
+  const session = (id: string, token: string) =>
+    Session.from({
+      accessToken: `access-${token}`,
+      expiresAt: Date.now() + 3_600_000,
+      refreshToken: `refresh-${token}`,
+      user: { email: `${id}@example.org`, id },
+    })
+
+  await first.change({ signIn: true }).commit(session('user_1', 'first'))
+  await second.reload()
+  full = true
+  const refused = await first
+    .change({ update: true })
+    .commit(session('user_1', 'refreshed'))
+    .catch((error: unknown) => error)
+  full = false
+
+  return { first, refused, revoked, second, session }
+}
 
 describe('toChain', () => {
   const accessKeyA = {

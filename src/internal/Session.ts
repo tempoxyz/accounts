@@ -1229,6 +1229,7 @@ export function create(options: create.Options): create.ReturnType {
     // of the same user. The store holds the session already, so the instance writes nothing, which
     // would overwrite a later refresh in another tab with its rotated token.
     if (!adopt) return current
+    const unsaved = !!current && writes.unsaved() === current
     writes.take(stored)
     const since = obtained
     const logouts = { ended: obtainedEnded, remote: obtainedLogouts }
@@ -1254,6 +1255,7 @@ export function create(options: create.Options): create.ReturnType {
       obtained: logouts,
       read: options.rotations,
       since,
+      unsaved,
     })
     // The plugins' hooks run as for another tab's message, only for a caller that commits no session
     // after the reload, since a commit runs them too. They run beside the reload, since a caller of
@@ -1402,7 +1404,9 @@ export function create(options: create.Options): create.ReturnType {
       const since = obtained
       const logouts = { ended: obtainedEnded, remote: obtainedLogouts }
       const local = machines.localGrant(actor.getSnapshot())
-      writes.take(read?.stored)
+      // An empty store holds no earlier copy of the session. Otherwise, a failed read shows nothing of
+      // the store, or the write below replaces what the store holds.
+      if (read && !read.stored) writes.take(undefined)
       // A logout that ended the Tempo ID session leaves no mark, as a sign-out with `everywhere` does.
       // One without an answer can leave the Tempo ID session, so it marks the instance as a sign-out
       // without `everywhere` does.
@@ -1449,6 +1453,7 @@ export function create(options: create.Options): create.ReturnType {
     })
     if (!adopted) return undefined
     if (stored && Session.expired(stored)) return undefined
+    const unsaved = !!current && writes.unsaved() === current
     writes.take(stored)
     // The hooks receive the session that the instance holds, with its own chain's access key.
     const session = machines.arranged({
@@ -1472,7 +1477,7 @@ export function create(options: create.Options): create.ReturnType {
       type: 'adopt',
     })
     // A session that the first read set came from the store too, so its drop revokes it as before.
-    revokeDropped(current, { obtained: logouts, read: listed, since })
+    revokeDropped(current, { obtained: logouts, read: listed, since, unsaved })
     return machines.signsIn({ current: hidden ? undefined : held, session })
       ? () => runSignIn(session!)
       : undefined
@@ -1851,7 +1856,8 @@ export function create(options: create.Options): create.ReturnType {
    * in the background. Two contexts that sign in at once can each save before the other's read, so
    * the later save overwrites a session that no sign-in revokes, and no store holds it. The
    * revocation skips a token that another context rotated into the stored session, or still keeps.
-   * It ignores an adopted sign-out, whose missed token {@link revokeErased} ends.
+   * It ignores an adopted sign-out, whose missed token {@link revokeErased} ends, unless no store
+   * held the token, so the sign-out could not end it.
    */
   function revokeDropped(
     current: Session.Any | undefined,
@@ -1865,15 +1871,18 @@ export function create(options: create.Options): create.ReturnType {
       read?: Promise<readonly Rotation[] | undefined> | undefined
       /** When the instance obtained `current`, in milliseconds since the epoch. */
       since: number
+      /** Whether the save of `current` failed, so no store held it. */
+      unsaved: boolean
     },
   ) {
-    const { obtained, read, since } = options
+    const { obtained, read, since, unsaved } = options
     const refreshToken = current?.refreshToken
     if (!refreshToken) return
     // Without a stored session, `machines.adopts` keeps every token, so the revocation would only
     // take the lock and read the store.
     const session = context().session
-    if (!session) return
+    if (!session)
+      return unsaved ? revokeErased(current, { obtained, since }) : undefined
     if (refreshToken === session.refreshToken) return
     // A sign-out after the adoption can empty the store before the revocation reads it.
     const commit = { context: context(), obtained, replacement: undefined }
@@ -1896,10 +1905,11 @@ export function create(options: create.Options): create.ReturnType {
   }
 
   /**
-   * Revokes the refresh token of `current`, a session that a sign-in here saved and another
-   * context's sign-out emptied, in the background, unless that sign-out ended it. A sign-out reads
-   * the store, then empties it without the lock, so it can erase a session that it never read. The
-   * check waits for the lock, which that sign-out holds while it revokes its own token.
+   * Revokes the refresh token of `current`, a session that a sign-in here saved, or that the store
+   * refused to save, and another context's sign-out emptied, in the background, unless that
+   * sign-out ended it. A sign-out reads the store, then empties it without the lock, so it can erase
+   * a session that it never read. The check waits for the lock, which that sign-out holds while it
+   * revokes its own token.
    */
   function revokeErased(
     current: Session.Any | undefined,
@@ -5466,19 +5476,12 @@ function settle(promise: Promise<unknown> | undefined) {
  */
 function queue(store: Store, options: queue.Options = {}) {
   let pending: Promise<unknown> = Promise.resolve()
-  // The value that the store kept in place of the last write, whose condition it failed.
-  let displaced: { value: Saved | null | undefined } | undefined
-  // Whether the last write failed, which leaves an earlier copy in the store.
-  let failed = false
-  // The session that the store held at the latest write that landed, or the latest read that the
-  // instance took in. A failed write leaves it there.
-  let held: Session.Any | undefined
-  // The session that the last write failed to save, which no store holds.
-  let unsaved: Session.Any | undefined
+  // How the last write ended, until the instance takes in what the store holds.
+  let outcome: queue.Outcome = { held: undefined, type: 'saved' }
 
   /** Runs `write` of `session` after every earlier write. A failed write fails only its own change. */
   const enqueue = (
-    write: () => Promise<typeof displaced>,
+    write: () => Promise<queue.Displaced | undefined>,
     session: Session.Any | undefined,
   ) => {
     const next = pending
@@ -5486,17 +5489,14 @@ function queue(store: Store, options: queue.Options = {}) {
       .then(write)
       .then(
         (kept) => {
-          displaced = kept
-          failed = false
           // The instance takes in the value that the store kept, as it takes in a read.
-          if (!kept) held = session
-          unsaved = undefined
+          outcome = kept
+            ? { ...kept, held: outcome.held, type: 'displaced' }
+            : { held: session, type: 'saved' }
           return !kept
         },
         (error: unknown) => {
-          displaced = undefined
-          failed = true
-          unsaved = session
+          outcome = { held: outcome.held, type: 'failed', unsaved: session }
           throw error
         },
       )
@@ -5567,15 +5567,19 @@ function queue(store: Store, options: queue.Options = {}) {
 
   return {
     /** Returns the value that the store kept in place of the last write, or `undefined` after a write. */
-    displaced: () => displaced,
-    failed: () => failed,
+    displaced: () => (outcome.type === 'displaced' ? outcome : undefined),
+    /**
+     * Returns whether the last write failed, which leaves an earlier copy in the store, and the
+     * instance took in no session of the store since.
+     */
+    failed: () => outcome.type === 'failed',
     /**
      * Returns the session that the store held before a failed write, or `undefined` for none. Once
      * the store holds another one, another context changed it since.
      */
-    held: () => held,
-    /** Returns the session that the last write failed to save, or `undefined` after a saved write. */
-    unsaved: () => unsaved,
+    held: () => outcome.held,
+    /** Returns the session that the last write failed to save, or `undefined` unless `failed`. */
+    unsaved: () => (outcome.type === 'failed' ? outcome.unsaved : undefined),
     /**
      * Resolves when every earlier write completed. It reads the queue after a microtask, since a
      * change that a subscriber sends during another change is processed only once that change's
@@ -5624,20 +5628,47 @@ function queue(store: Store, options: queue.Options = {}) {
         })
       }, session),
     storage,
-    /** Records `session`, which the store holds, as the one that the instance took in. */
+    /**
+     * Records `session`, which the store holds, as the one that the instance took in. The store then
+     * holds no earlier copy, so a write that failed before counts no more. A displaced write keeps
+     * its value, which its commit can still read.
+     */
     take(session: Session.Any | undefined) {
-      held = session
+      outcome =
+        outcome.type === 'displaced'
+          ? { ...outcome, held: session }
+          : { held: session, type: 'saved' }
     },
   }
 }
 
 declare namespace queue {
+  /** The value that the store kept in place of a write, whose condition it failed. */
+  type Displaced = { value: Saved | null | undefined }
+
   type Options = TempoAccount.deserialize.Options & {
     /** Whether the instance holds guest sessions. Without it, a stored guest session reads as signed out. */
     guest?: boolean | undefined
     /** The accounts that only the instance holds, which no write saves. Defaults to none. */
     local?: Pick<WeakSet<object>, 'has'> | undefined
   }
+
+  /** How a write ended. */
+  type Outcome = {
+    /**
+     * The session that the store held at the latest write that landed, or the latest read that the
+     * instance took in. A failed write leaves it there.
+     */
+    held: Session.Any | undefined
+  } & (
+    | (Displaced & { type: 'displaced' })
+    | {
+        type: 'failed'
+        /** The session that the write failed to save, which no store holds. */
+        unsaved: Session.Any | undefined
+      }
+    | { type: 'saved' }
+  )
 }
 
 /** The state machines that this module runs. */
@@ -8206,7 +8237,7 @@ export namespace machines {
     type Options = {
       /** The instance's session. */
       current: Session.Any | undefined
-      /** Whether the last write to the store failed. */
+      /** Whether the last write to the store failed, and the instance took in no session of it since. */
       failed: boolean
       /** The session that the store held before the failed write, or `undefined` for none. */
       held: Session.Any | undefined
@@ -8236,7 +8267,7 @@ export namespace machines {
     type Options = {
       /** The instance's session. */
       current: Session.Any | undefined
-      /** Whether the last write to the store failed. */
+      /** Whether the last write to the store failed, and the instance took in no session of it since. */
       failed: boolean
     }
 
