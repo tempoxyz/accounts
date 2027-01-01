@@ -59,7 +59,8 @@ export type Store = {
    * so concurrent sign-ins of one `sid` keep each session. Every instance on the store refreshes
    * its session through it, so two instances send one refresh: without Web Locks, such as in React
    * Native, and for a store that is not `local`, such as `Store.redis` that processes share, whose
-   * Web Locks span one process only. The `viem` plugin holds it while a transaction carries an
+   * Web Locks span one process only. The `backend` plugin revokes and deletes each ended session through
+   * it, so processes that end one session at once send one revocation. The `viem` plugin holds it while a transaction carries an
    * access key's key authorization, so one process registers the access key at a time. `Store.file`, `Store.memory`, `Store.postgres`, `Store.redis`, `Store.durableObject` and the `store` of `Sessions.durableObject` of `accounts/cloudflare`, and the store of `accounts/expo` set it. Absent, each instance
    * orders only its own writes and refreshes. A lock that a stale holder can lose, such as the lock
    * file of `Store.file` or the lease of `Store.postgres`, passes `fn` a `check`, which throws once
@@ -119,7 +120,8 @@ export type Store = {
    * deletes the entry. The `backend` plugin writes the logout index of each `sid` with it, so
    * concurrent sign-ins of one `sid` on different processes keep each session, in the round trips
    * of a read and a write. The `siwe` plugin replaces each sign-in in progress with its session
-   * through it, so a sign-out of another process ends the sign-in or its session. The `redirect`
+   * through it, so a sign-out of another process ends the sign-in or its session. The `backend` plugin records
+   * the latest `end` of each session ID with it, so a delayed write keeps a later one. The `redirect`
    * plugin removes its sign-out flag with it, so where `update` is one conditional write, a newer flag of another instance stays. On a `local` store, the plugin
    * also writes the email of each sign-in with it, so a refresh writes no email that the store holds. Absent, the plugin keeps the
    * flag, except in IndexedDB, the default store in a browser, and stores the flag that the sign-in

@@ -63,7 +63,11 @@ const refusals = [
  * // { clientId: 'tempo-wallet', id: 'Xk2…', issuedAt: 1794811083000, sessionId: '0f9c…', userId: 'user_…' }
  * // The app's own index lists the session IDs of each `sid`, since one Tempo ID session can sign in several.
  * const ids = await sessionIds.get(token.sessionId)
- * await Promise.all(ids.map((id) => accounts.backend.end({ id, revoke: false })))
+ * await Promise.all(
+ *   ids.map((id) =>
+ *     accounts.backend.end({ id, issuedAt: token.issuedAt, revoke: false, sid: token.sessionId }),
+ *   ),
+ * )
  * ```
  */
 export function create(

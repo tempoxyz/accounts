@@ -455,6 +455,7 @@ export function sessions<env>(
       options: sessions.Call<{
         id: string
         pending: Pending.WithoutAccessKey
+        startedAt?: number | undefined
         tag?: string | undefined
         url: string
       }>,
@@ -545,9 +546,15 @@ export function sessions<env>(
         issuedAt,
         ...(revoke === undefined ? {} : { revoke }),
       })
-      return ended?.tag === undefined
-        ? undefined
-        : { sid: ended.sid, tag: ended.tag }
+      if (ended?.tag === undefined) {
+        if (ended?.failure) throw ended.failure.error
+        return undefined
+      }
+      return {
+        ...(ended.failure ? { failed: true } : {}),
+        sid: ended.sid,
+        tag: ended.tag,
+      }
     }
 
     /**
@@ -761,6 +768,11 @@ export declare namespace sessions {
       options: Call<{
         id: string
         pending: Pending.WithoutAccessKey
+        /**
+         * When the sign-in started, in milliseconds. An `end` of the ID since then ends the sign-in.
+         * Absent, as from a Worker of an earlier release, any `end` of the ID ends it.
+         */
+        startedAt?: number | undefined
         /** The tag of the session's entry in the index of its `sid`, which `end` returns. */
         tag?: string | undefined
         url: string
@@ -833,6 +845,11 @@ export declare namespace sessions {
      */
     type ReturnType =
       | {
+          /**
+           * Whether the storage failed to end the sign-in in progress, so the Worker throws once it
+           * removed the entry. Absent without a failure.
+           */
+          failed?: true | undefined
           /** The Tempo ID session that the session named. */
           sid: string
           /** The tag that the Worker gave the session's entry at its save. */

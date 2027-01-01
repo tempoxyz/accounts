@@ -58,6 +58,8 @@ async function run(
         '}',
         // `fail` makes each later read of the object's storage reject.
         "SESSIONS.prototype.fail = function () { this.ctx.storage.get = () => Promise.reject(new Error('storage failed')) }",
+        // `refuse` makes the object's storage refuse the record of each later end.
+        "SESSIONS.prototype.refuse = function () { const { storage } = this.ctx; const put = storage.put.bind(storage); storage.put = (entries, ...rest) => Object.keys(entries).some((key) => key.includes('tempo-id:ended:')) ? Promise.reject(new Error('storage refused')) : put(entries, ...rest) }",
       ].join('\n'),
       loader: 'ts',
       resolveDir: import.meta.dirname,
@@ -212,6 +214,78 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
           0,
           1,
         ],
+      }
+    `)
+  })
+
+  test('behavior: an end ends a redirect sign-in in its object, also a sealed one that the object does not hold', async () => {
+    const requests: string[] = []
+    const server = Http.createServer((request, response) => {
+      requests.push(request.url!)
+      request.resume()
+      const claims = Buffer.from(
+        JSON.stringify({
+          aud: 'app',
+          exp: Math.floor(Date.now() / 1000) + 600,
+          iss: `http://127.0.0.1:${port}`,
+          sub: 'user',
+        }),
+      ).toString('base64url')
+      response.setHeader('content-type', 'application/json')
+      response.end(
+        JSON.stringify({
+          access_token: 'access',
+          expires_in: 600,
+          id_token: `e30.${claims}.signature`,
+          refresh_token: 'refresh',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as AddressInfo
+
+    const result = await run([
+      'const signIn = async (options) => {',
+      '  const accounts = Accounts.create({',
+      "    clientId: 'app',",
+      "    clientSecret: 'secret',",
+      '    plugins: [backend({ ...options.backend, sessions: Sessions.durableObject(namespace) })],',
+      "    redirectUri: 'https://app.example.com/callback',",
+      `    url: 'http://127.0.0.1:${port}',`,
+      '  })',
+      '  const { id, sealed, url } = await accounts.backend.start({ accessKey: false, par: false })',
+      "  const state = new URL(url).searchParams.get('state')",
+      '  if (options.end) await accounts.backend.end({ id })',
+      '  return accounts.backend',
+      '    .complete({ id, sealed, url: `https://app.example.com/callback?code=1&state=${state}` })',
+      "    .then(() => 'signed in', (e) => e.name)",
+      '}',
+      "const secret = { secret: 'a-secret-of-at-least-32-characters!' }",
+      'return Response.json({',
+      '  sealed: await signIn({ backend: secret, end: true }),',
+      '  sealedKept: await signIn({ backend: secret }),',
+      '  stored: await signIn({ end: true }),',
+      '  storedKept: await signIn({}),',
+      '})',
+    ])
+
+    expect({ requests, result }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "/oauth2/token",
+          "/oauth2/revoke",
+          "/oauth2/token",
+          "/oauth2/token",
+        ],
+        "result": {
+          "sealed": "Accounts.PendingNotFoundError",
+          "sealedKept": "signed in",
+          "stored": "Accounts.PendingNotFoundError",
+          "storedKept": "signed in",
+        },
       }
     `)
   })
@@ -889,6 +963,28 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
         "entries": 1,
         "sid": "sid_1",
         "tag": "string",
+      }
+    `)
+  })
+
+  test('behavior: an end drops the entry from the index of the sid before it throws for a storage that refuses its record', async () => {
+    const result = await run([
+      "const idToken = `e30.${btoa(JSON.stringify({ sid: 'sid_1' }))}.signature`",
+      'const session = { accessToken: "access-token", expiresAt: Date.now() + 3600000, idToken, user: { email: "user@example.com", id: "user_1" } }',
+      "const index = env.SESSIONS.getByName(JSON.stringify(['app', 'sid_1', 'sid']))",
+      'const entries = async () => ((await index.getItem({ key: "tempo-id:sid:sid_1" })).value?.entries ?? []).length',
+      'const { id } = await accounts.backend.save({ session })',
+      'const linked = await entries()',
+      "await env.SESSIONS.getByName(JSON.stringify(['app', id])).refuse()",
+      "const ended = await accounts.backend.end({ id }).then(() => 'ended', (e) => e.message)",
+      'return Response.json({ ended, entries: await entries(), linked })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "ended": "Failed end: the storage of the Durable Object kept a sign-in in progress. End the session again.",
+        "entries": 0,
+        "linked": 1,
       }
     `)
   })

@@ -961,6 +961,417 @@ describe('BackendSessions.create', () => {
     `)
   })
 
+  test('completes a redirect that starts under an ID after its end, and none that started earlier, also for a sealed one whose caller passes no start', async () => {
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      const claims = Base64.fromString(
+        JSON.stringify({
+          aud: 'https://app.example.com',
+          email: 'user@example.com',
+          exp: Math.floor(Date.now() / 1000) + 600,
+          iss: `http://127.0.0.1:${port}`,
+          sub: 'user_1',
+        }),
+        { pad: false, url: true },
+      )
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify({
+          access_token: 'access-token',
+          expires_in: 3600,
+          id_token: `e30.${claims}.signature`,
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as AddressInfo
+    const store = Store.memory()
+    const sessions = BackendSessions.create(
+      Accounts.create({
+        clientId: 'https://app.example.com',
+        redirectUri: 'https://app.example.com/callback',
+        url: `http://127.0.0.1:${port}`,
+      }).config,
+      { store },
+    )
+    const id = 'session_1'
+    /** Starts a redirect under the ID, and returns its state as the browser can hold it, and its callback. */
+    async function start() {
+      const { url } = await sessions.start({ id, par: false })
+      const { pending } = (await store.getItem(`tempo-id:pending:${id}`)) as {
+        pending: NonNullable<BackendSessions.complete.Options['pending']>
+      }
+      const state = new URL(url).searchParams.get('state')
+      return {
+        pending,
+        startedAt: Date.now(),
+        url: `https://app.example.com/callback?code=code&state=${state}`,
+      }
+    }
+    const complete = (options: Omit<BackendSessions.complete.Options, 'id'>) =>
+      sessions.complete({ ...options, id }).then(
+        (session) => session.id,
+        (error: Error) => error.name,
+      )
+
+    const first = await start()
+    await sessions.end({ id })
+    const stored = await complete({ url: first.url })
+    const sealed = await complete(first)
+    const second = await start()
+    const unknown = await complete({ pending: second.pending, url: second.url })
+    const again = await start()
+
+    expect({
+      again: await complete({ url: again.url }),
+      sealed,
+      stored,
+      unknown,
+    }).toMatchInlineSnapshot(`
+      {
+        "again": "session_1",
+        "sealed": "Accounts.PendingNotFoundError",
+        "stored": "Accounts.PendingNotFoundError",
+        "unknown": "Accounts.PendingNotFoundError",
+      }
+    `)
+  })
+
+  test('resolves an end after the millisecond that it records, and keeps the record 10 minutes longer than a sign-in with a funding page waits', async () => {
+    const memory = Store.memory()
+    const lifetimes = new Set<number>()
+    const sessions = BackendSessions.create(
+      Accounts.create({
+        clientId: 'https://app.example.com',
+        url: 'http://127.0.0.1:9',
+      }).config,
+      {
+        store: Store.from({
+          ...memory,
+          update: (key, fn) =>
+            memory.update!(key, (stored) => {
+              const written = fn(stored)
+              if (key.startsWith('tempo-id:ended:')) {
+                const { endedAt } = written.value as { endedAt: number }
+                lifetimes.add((written.expiresAt! - endedAt) / 60_000)
+              }
+              return written
+            }),
+        }),
+      },
+    )
+
+    const later: boolean[] = []
+    for (let index = 0; index < 20; index++) {
+      const id = `session_${index}`
+      await sessions.end({ id })
+      const startedAt = Date.now()
+      const { endedAt } = (await memory.getItem(`tempo-id:ended:${id}`)) as {
+        endedAt: number
+      }
+      later.push(startedAt > endedAt)
+    }
+
+    expect({
+      later: new Set(later),
+      minutes: lifetimes,
+    }).toMatchInlineSnapshot(`
+      {
+        "later": Set {
+          true,
+        },
+        "minutes": Set {
+          30,
+        },
+      }
+    `)
+  })
+
+  test('keeps the latest of two ends of an ID whose writes land in the other order, also on a store without `update`', async () => {
+    const config = Accounts.create({
+      clientId: 'https://app.example.com',
+      url: 'http://127.0.0.1:9',
+    }).config
+    const id = 'session_1'
+    /** Returns which of the two ends the store keeps. */
+    async function run(store: Store.Store) {
+      const gate = Promise.withResolvers<void>()
+      const waits = async (key: string) => {
+        if (key.startsWith('tempo-id:ended:')) await gate.promise
+      }
+      const { update } = store
+      const own = BackendSessions.create(config, { store })
+      // The record of the other process reaches the store late, as over a network.
+      const other = BackendSessions.create(config, {
+        store: Store.from({
+          ...store,
+          async getItem(key) {
+            await waits(key)
+            return store.getItem(key)
+          },
+          ...(update
+            ? {
+                async update(key, fn) {
+                  await waits(key)
+                  return update(key, fn)
+                },
+              }
+            : {}),
+        }),
+      })
+
+      const earlier = other.end({ id, revoke: false })
+      const startedAt = Date.now()
+      await expect.poll(() => Date.now() > startedAt).toBe(true)
+      await own.end({ id })
+      const later = await store.getItem(`tempo-id:ended:${id}`)
+      gate.resolve()
+      await earlier
+      const { endedAt, unrevokedAt } = (await store.getItem(
+        `tempo-id:ended:${id}`,
+      )) as { endedAt: number; unrevokedAt: number }
+      return {
+        latest: endedAt === (later as { endedAt: number }).endedAt,
+        unrevokedEarlier: unrevokedAt < endedAt,
+      }
+    }
+    const { update: _, ...memory } = Store.memory()
+
+    expect(await Promise.all([run(Store.memory()), run(Store.from(memory))]))
+      .toMatchInlineSnapshot(`
+      [
+        {
+          "latest": true,
+          "unrevokedEarlier": true,
+        },
+        {
+          "latest": true,
+          "unrevokedEarlier": true,
+        },
+      ]
+    `)
+  })
+
+  test('keeps a redirect that starts under an ID while an earlier end of the ID waits to delete one, also on a store without `update`', async () => {
+    const config = Accounts.create({
+      clientId: 'https://app.example.com',
+      redirectUri: 'https://app.example.com/callback',
+      url: 'http://127.0.0.1:9',
+    }).config
+    const id = 'session_1'
+    const key = `tempo-id:pending:${id}`
+    /** Returns whether the store keeps the later redirect. */
+    async function run(store: Store.Store) {
+      const gate = Promise.withResolvers<void>()
+      const waits = async (name: string) => {
+        if (name === key) await gate.promise
+      }
+      const { update } = store
+      const own = BackendSessions.create(config, { store })
+      // The calls of the other process for the redirect reach the store late, as over a network.
+      const other = BackendSessions.create(config, {
+        store: Store.from({
+          ...store,
+          async getItem(name) {
+            await waits(name)
+            return store.getItem(name)
+          },
+          async removeItem(name) {
+            await waits(name)
+            await store.removeItem(name)
+          },
+          ...(update
+            ? {
+                async update(name, fn) {
+                  await waits(name)
+                  return update(name, fn)
+                },
+              }
+            : {}),
+        }),
+      })
+
+      const ending = other.end({ id })
+      const endedAt = Date.now()
+      await expect.poll(() => Date.now() > endedAt).toBe(true)
+      await own.start({ id, par: false })
+      const started = await store.getItem(key)
+      gate.resolve()
+      await ending
+      return (
+        JSON.stringify(await store.getItem(key)) === JSON.stringify(started)
+      )
+    }
+    const { update: _, ...memory } = Store.memory()
+
+    expect(await Promise.all([run(Store.memory()), run(Store.from(memory))]))
+      .toMatchInlineSnapshot(`
+      [
+        true,
+        true,
+      ]
+    `)
+  })
+
+  test('keeps a redirect that starts under an ID while an end of the ID waits for an earlier one with a sid', async () => {
+    const config = Accounts.create({
+      clientId: 'https://app.example.com',
+      redirectUri: 'https://app.example.com/callback',
+      url: 'http://127.0.0.1:9',
+    }).config
+    const id = 'session_1'
+    const gate = Promise.withResolvers<void>()
+    const store = Store.memory()
+    const own = BackendSessions.create(config, { store })
+    // The other process reads the session late, as over a network.
+    const other = BackendSessions.create(config, {
+      store: Store.from({
+        ...store,
+        async getItem(name) {
+          if (name === 'tempo-id:session:' + id) await gate.promise
+          return store.getItem(name)
+        },
+      }),
+    })
+
+    const earlier = other.end({ id, sid: 'sid_1' })
+    const ending = other.end({ id })
+    const endedAt = Date.now()
+    await expect.poll(() => Date.now() > endedAt).toBe(true)
+    await own.start({ id, par: false })
+    const key = 'tempo-id:pending:' + id
+    const started = await store.getItem(key)
+    gate.resolve()
+    await Promise.all([earlier, ending])
+
+    expect(started).toBeDefined()
+    expect(await store.getItem(key)).toEqual(started)
+  })
+
+  test('resolves a second end of an ID within a second on Workers KV, which refuses a second write of a key within a second, and records it', async () => {
+    const miniflare = new Miniflare(
+      convertV4MiniflareOptions({
+        kvNamespaces: ['STORE'],
+        modules: true,
+        script: 'export default { fetch: () => new Response() }',
+      }),
+    )
+    onTestFinished(() => miniflare.dispose())
+    const kv: WorkersKv.create.Namespace =
+      await miniflare.getKVNamespace('STORE')
+    const written = new Map<string, number>()
+    let refusals = 0
+    const store = WorkersKv.create({
+      delete: (key) => kv.delete(key),
+      getWithMetadata: <metadata>(key: string, type: 'text') =>
+        kv.getWithMetadata<metadata>(key, type),
+      async put(key, value, options) {
+        const now = Date.now()
+        if (now - (written.get(key) ?? 0) < 1000) {
+          refusals++
+          throw new Error('KV PUT failed: 429 Too Many Requests')
+        }
+        written.set(key, now)
+        await kv.put(key, value, options)
+      },
+    })
+    const { config } = Accounts.create({
+      clientId: 'https://app.example.com',
+      url: 'http://127.0.0.1:9',
+    })
+    const id = 'session_1'
+
+    // Each request of a Worker creates an instance of its own.
+    await BackendSessions.create(config, { store }).end({ id })
+    const secondAt = Date.now()
+    await BackendSessions.create(config, { store }).end({ id })
+    const { endedAt } = (await store.getItem(`tempo-id:ended:${id}`)) as {
+      endedAt: number
+    }
+
+    expect({
+      recorded: endedAt >= secondAt,
+      refusals,
+    }).toMatchInlineSnapshot(`
+      {
+        "recorded": true,
+        "refusals": 1,
+      }
+    `)
+  })
+
+  test('drops an ended session from the index of its `sid` before it throws for a failed record of the end, or returns both to a caller that keeps the index elsewhere', async () => {
+    const { config } = Accounts.create({
+      clientId: 'https://app.example.com',
+      url: 'http://127.0.0.1:9',
+    })
+    const memory = Store.memory()
+    // The store refuses the record of each end.
+    const store = Store.from({
+      ...memory,
+      update(key, fn) {
+        if (key.startsWith('tempo-id:ended:'))
+          return Promise.reject(new Error('Refused write.'))
+        return memory.update!(key, fn)
+      },
+    })
+    const own = BackendSessions.create(config, { store })
+    const elsewhere = BackendSessions.create(config, { indexes: false, store })
+    const id = 'session_1'
+    const sid = 'sid_1'
+    const payload = Base64.fromString(JSON.stringify({ sid }), {
+      pad: false,
+      url: true,
+    })
+    const save = () =>
+      own.save({
+        id,
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          idToken: `e30.${payload}.signature`,
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+        tag: 'tag_1',
+      })
+    const end = (sessions: BackendSessions.create.ReturnType) =>
+      sessions.end({ id }).then(
+        () => 'ended',
+        (error: Error) => error.message,
+      )
+
+    await save()
+    await own.link({ id, sid })
+    const ended = await end(own)
+    const index = await memory.getItem(`tempo-id:sid:${sid}`)
+    await save()
+    const returned = await elsewhere.end_unlink({ id })
+    await save()
+
+    expect({
+      ended,
+      endedElsewhere: await end(elsewhere),
+      index,
+      returned,
+    }).toMatchInlineSnapshot(`
+      {
+        "ended": "Refused write.",
+        "endedElsewhere": "Refused write.",
+        "index": undefined,
+        "returned": {
+          "failure": {
+            "error": [Error: Refused write.],
+          },
+          "sid": "sid_1",
+          "tag": "tag_1",
+        },
+      }
+    `)
+  })
+
   test('stores a Tempo ID session under an ID whose SIWE sign-in an end ended', async () => {
     const sessions = BackendSessions.create(
       Accounts.create({
