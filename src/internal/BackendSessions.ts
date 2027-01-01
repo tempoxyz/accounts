@@ -1242,7 +1242,13 @@ export function create(
         if (!ended) return viewTempoId(stored, id)
         await exclusively(id, async () => {
           // An `end` that found the session first decided the revocation of its refresh token.
-          const current = await entry(id).catch(() => stored)
+          // A failed read hides such an `end`, and a second revocation revokes every refresh token of
+          // the app for the user. So the callback then deletes the session and sends no revocation.
+          let unread = false
+          const current = await entry(id).catch(() => {
+            unread = true
+            return stored
+          })
           if (
             !current ||
             current.method === 'siwe' ||
@@ -1266,7 +1272,7 @@ export function create(
             // An end with `revoke: false` can join the recorded one after the first read, and that read
             // can have failed, so the record decides again.
             const latest = ended.revoke ? await readEnd() : ended
-            if ((latest ?? ended).revoke && refreshToken)
+            if ((latest ?? ended).revoke && refreshToken && !unread)
               await Api.revoke(auth, { refreshToken }).catch(() => undefined)
           }
         })

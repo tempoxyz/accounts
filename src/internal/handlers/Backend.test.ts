@@ -2192,8 +2192,13 @@ describe('fetch', () => {
     `)
   })
 
-  test('sends one revocation for a callback and an end of another process, whichever finds the session first', async () => {
-    async function run(first: 'callback' | 'end') {
+  test('sends one revocation for a callback and an end of another process, whichever finds the session first, also when the callback fails to read it', async () => {
+    async function run(
+      first: 'callback' | 'end',
+      options: { unread?: boolean | undefined } = {},
+    ) {
+      // Whether the callback's reads of the session fail.
+      let failing = options.unread ?? false
       const memory = Store.memory()
       const revoking = Promise.withResolvers<void>()
       const stored = Promise.withResolvers<void>()
@@ -2213,6 +2218,8 @@ describe('fetch', () => {
           async getItem(key) {
             if (first === 'end' && key.startsWith('tempo-id:ended:'))
               await revoking.promise
+            if (failing && key.startsWith('tempo-id:session:'))
+              throw new Error('The store timed out.')
             return memory.getItem(key)
           },
           async setItem(key, value, options) {
@@ -2242,6 +2249,7 @@ describe('fetch', () => {
       }
       await ending
       const { status } = await redeeming
+      failing = false
       const session = await own.backend.get({ id })
       return { callback: status, requests, session }
     }
@@ -2249,6 +2257,7 @@ describe('fetch', () => {
     expect({
       callback: await run('callback'),
       end: await run('end'),
+      unread: await run('end', { unread: true }),
     }).toMatchInlineSnapshot(`
       {
         "callback": {
@@ -2260,6 +2269,14 @@ describe('fetch', () => {
           "session": undefined,
         },
         "end": {
+          "callback": 400,
+          "requests": [
+            "/oauth2/token",
+            "/oauth2/revoke",
+          ],
+          "session": undefined,
+        },
+        "unread": {
           "callback": 400,
           "requests": [
             "/oauth2/token",
