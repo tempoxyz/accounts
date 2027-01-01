@@ -367,8 +367,11 @@ export declare namespace relay {
      * and no API key. A response of the Tempo API without JSON, such as the error page of a
      * gateway, returns the same 503 and reason. A 429 without JSON keeps its status and
      * `Retry-After`, with the reason `rate_limited`, and another 4xx keeps its status, with the
-     * reason `unexpected`. The DPoP proof of a DPoP token verifies against
-     * `url`, or `request.url` without it.
+     * reason `unexpected`. If the `signal` of the request aborts before the Tempo API answers, such
+     * as when the page closes, the route ends its own request. A request that can broadcast a
+     * transaction, such as `eth_sendRawTransactionSync`, continues, and so does one above 64 KiB.
+     *
+     * The DPoP proof of a DPoP token verifies against `url`, or `request.url` without it.
      * @throws {Error} When a `POST` reaches the Viem relay and the `viem` plugin lacks a definition for `chainId`.
      *   Return the chain's definition as the `viem` plugin's `chain`.
      */

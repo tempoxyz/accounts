@@ -1514,21 +1514,26 @@ export function create(options: create.Options): create.ReturnType {
     },
   }
 
+  /** The digests of the latest 32 refresh tokens that `revoked.write` marked in the instance. */
+  const revokedDigests: string[] = []
+
   /**
    * The refresh tokens that a context revoked, such as another tab, as SHA-256 digests. A second
    * revocation of a rotated token counts as a reuse, which can revoke the app's tokens on the user's
    * other devices. One of a token that no refresh rotated ends nothing more. Reads and writes run
    * under the lock, so a run of the lock reads the digests once, and writes them once. A failed read
-   * returns none. A failed write marks nothing.
+   * returns none. A failed write marks nothing in the store. The instance keeps the digests of each
+   * `write`, so a failed write or read never makes it revoke a token twice.
    */
   const revoked = {
-    /** Returns whether `digests` hold the refresh token of `session`. */
+    /** Returns whether `digests`, or the instance's own marks, hold the refresh token of `session`. */
     has(
       digests: readonly string[],
       session: Pick<Session.Any, 'refreshToken'> | undefined,
     ) {
       if (!session?.refreshToken) return false
-      return digests.includes(digest(session.refreshToken))
+      const entry = digest(session.refreshToken)
+      return digests.includes(entry) || revokedDigests.includes(entry)
     },
     /** Reads the digests, or none when the read fails. */
     async read(): Promise<readonly string[]> {
@@ -1551,6 +1556,12 @@ export function create(options: create.Options): create.ReturnType {
       tokens: readonly string[],
       options: { always?: boolean | undefined } = {},
     ): Promise<void> {
+      // Only a mark ahead of a revocation, through `mark`, can be removed again.
+      const added = tokens.map((token): string => digest(token))
+      revokedDigests.push(
+        ...added.filter((entry) => !revokedDigests.includes(entry)),
+      )
+      revokedDigests.splice(0, Math.max(0, revokedDigests.length - 32))
       await revoked.mark(digests, tokens, options)
     },
     /** Writes as `write` does, and returns whether no store misses the digests. */
@@ -2352,8 +2363,9 @@ export function create(options: create.Options): create.ReturnType {
 
   /**
    * Revokes the refresh token of `session`, a restore's that a sign-out overtook, under the lock,
-   * unless a logout since `started` can have revoked it, a later change followed the sign-out, or a
-   * context revoked it. It ends no Tempo ID session. A revocation without an answer rejects, and
+   * unless a logout since `started` can have revoked it, or a context revoked it. A sign-in that
+   * followed the sign-out never held the token, so the restore revokes it then too. It ends no Tempo ID
+   * session. A revocation without an answer rejects, and
    * enters the unanswered entry, or the instance's retained tokens when the store refuses the entry,
    * so the next sign-out sends it again.
    */
@@ -2388,7 +2400,6 @@ export function create(options: create.Options): create.ReturnType {
           // A sign-out with `everywhere` that started since waits for the lock, so the restore
           // frees it, and waits for that logout's outcome.
           if (restored === undefined) return false
-          if (current.signedOut !== current.version) return true
           // The mark keeps a caller that discards the session after a later sign-in, such as a
           // retry's renewal, from a second revocation.
           const digests = await revoked.read()
@@ -2679,21 +2690,27 @@ export function create(options: create.Options): create.ReturnType {
         resaving = undefined
         let stored: Session.Any | undefined
         // A sign-out in another context can revoke the unsaved refresh token and fail to erase the
-        // record, so the digests of revoked tokens keep the save from restoring it.
+        // record, so the digests of revoked tokens keep the save from restoring it. A failed read of
+        // them saves nothing, and the next load tries again. The reload commits no session, so an
+        // adopted sign-in of another user runs the plugins' hooks.
         const [, digests] = await Promise.all([
           reload({
+            hooks: true,
             onStored(session) {
               stored = session
             },
           }),
-          revoked.read(),
+          revoked.checked().catch(() => undefined),
         ])
         const { session } = context()
         if (!machines.resaves({ session, stored, unsaved: writes?.unsaved() }))
           return
-        if (revoked.has(digests, session)) return
+        if (!digests || revoked.has(digests, session)) return
         set(session, { expected: { session: stored }, update: true })
         await writes?.flush()
+        // Another context that takes no lock can save or empty the store after the read, and the
+        // conditional write keeps its record. The instance then reads that record, as a commit does.
+        if (writes?.displaced()) await reload({ hooks: true })
       },
       { counted: false },
     )
@@ -3906,6 +3923,10 @@ export function create(options: create.Options): create.ReturnType {
     },
     lapsed: () => !!actor && machines.lapsed(actor.getSnapshot()),
     load,
+    async loggedOut() {
+      if (!actor || context().logouts.running === 0) return
+      await waitFor(actor, (snapshot) => snapshot.context.logouts.running === 0)
+    },
     move(chainId) {
       actor?.send({ chainId, type: 'renewing.move' })
     },
@@ -4918,6 +4939,11 @@ export declare namespace create {
      * Starts the read that `load` shares. Resolves `false` after a failed read, and never rejects.
      */
     expiring: () => Promise<boolean>
+    /**
+     * Resolves once every sign-out with `everywhere` of the instance that runs now settles, with
+     * its logout. Resolves at once without one. Never rejects.
+     */
+    loggedOut: () => Promise<void>
     /**
      * Starts the one read of the saved session that `load` shares, such as beside a restore's own
      * reads. The next `load` takes its result, a failure too, and a later `load` reads again. Never

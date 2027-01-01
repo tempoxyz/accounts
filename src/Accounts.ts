@@ -1680,6 +1680,10 @@ export type Accounts<
        * If the session's access keys expire during the refresh, the session empties for renewal,
        * the new refresh token is revoked, and the call returns `undefined`.
        *
+       * If the user leaves a page during a refresh, the browser drops the answer. A page that loads
+       * within 20 seconds sends the refresh token again in the background. Tempo ID then returns the
+       * same tokens, so the user stays signed in.
+       *
        * @throws {RequestError} When the token endpoint refuses the request:
        *   - `invalid_grant`: The refresh token was revoked, expired, or used more than 30 seconds
        *     earlier. Sign in again. This code carries a `reason` only for a refusal of the session's
@@ -1792,7 +1796,9 @@ export type Accounts<
      * sign-out with the `redirect` plugin and `open` leaves the system browser's session. A
      * sign-in of the instance that commits before the logout starts, such as during the
      * revocation, holds the Tempo ID session, so the sign-out sends no logout. Another
-     * user's sign-in in another context on the store, such as another tab, holds it too. The
+     * user's sign-in in another context on the store, such as another tab, holds it too.
+     * `passkey.signIn` and `email.signIn` wait for the logout before they send the assertion or the
+     * code, so its response never ends their new Tempo ID session. The
      * store holds a signed-out mark of the logout until its answer, so a reload of the page during
      * the logout authorizes nothing. On a page or in a browser worker, a logout that ends the Tempo
      * ID session then clears the mark. Elsewhere, the mark stays until the next sign-in, since a
@@ -2110,8 +2116,9 @@ export declare namespace from {
  * instead.
  *
  * Without `accessKey`, each sign-in without a challenge requests an access key that may transfer up
- * to 5 OUSD, and expires a day after the sign-in. `accessKey: false` requests none. `account: false`
- * signs users in without a Tempo Account and without an access key.
+ * to 5 OUSD, and expires a day after the sign-in. A backend's sign-in without a page, such as with an
+ * emailed code, requests none. `accessKey: false` requests none. `account: false` signs users in
+ * without a Tempo Account and without an access key.
  *
  * @throws {TypeError} For `accessKey` beside `account: false`.
  * @throws {TypeError} For a DPoP key that lasts as long as the process, such as the `dpop` plugin's
@@ -2670,6 +2677,7 @@ export function create<
         ])
         return loaded
       },
+      loggedOut: session.loggedOut,
       name,
       onSignOut(listener) {
         signOutListeners.add(listener)
@@ -2734,6 +2742,18 @@ export function create<
       unmark: session.unmark,
       unread: session.unread,
     },
+  }
+
+  // The browser drops the answer of a refresh when the user leaves its page. The next page thus
+  // sends the refresh token again, while Tempo ID still returns the same tokens. It runs beside the
+  // page's first load of the session. A failure surfaces at the next call that refreshes.
+  if (enabled && typeof document !== 'undefined') {
+    const unsubscribe = session.status.subscribe((status) => {
+      if (status.status === 'pending') return
+      unsubscribe()
+      if (status.status === 'signedIn')
+        void Refresh.resume(context).catch(() => undefined)
+    })
   }
 
   // The result of a refresh after a refusal: the session, and whether Tempo ID issued tokens to a
@@ -5226,7 +5246,9 @@ export declare namespace create {
          * expires a day after the sign-in, as one of a sign-in's own `accessKey` does. Defaults to
          * an access key that may transfer up to 5 OUSD, and expires a day after the sign-in. The
          * default applies to no sign-in with a challenge, whose signature stays an EIP-191
-         * signature, and to no page whose `store` has `json`, which cannot keep the access key.
+         * signature, and to no page whose `store` has `json`, which cannot keep the access key. It
+         * also applies to no sign-in of a backend without a page: `email.signIn` with client
+         * authentication, and `backend.exchange`. Only a page signs an access key.
          */
         accessKey?:
           | Permissions

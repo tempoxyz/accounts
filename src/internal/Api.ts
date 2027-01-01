@@ -1156,6 +1156,22 @@ export function bound(token: string) {
 }
 
 /**
+ * Returns when Tempo ID issued the access token `token`, its `iat` in seconds, or `undefined` for a
+ * token without it.
+ */
+export function issuedAt(token: string) {
+  try {
+    const payload = token.split('.')[1] ?? ''
+    if (!segment.test(payload)) return undefined
+    const claims = JSON.parse(Base64.toString(payload)) as { iat?: unknown }
+    return typeof claims.iat === 'number' ? claims.iat : undefined
+  } catch {
+    // A token that does not decode names no time.
+    return undefined
+  }
+}
+
+/**
  * Returns the lifetime of the access token `token`, its `exp` after its `iat`, in milliseconds, or
  * `undefined` for a token without both claims.
  */

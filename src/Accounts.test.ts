@@ -16605,6 +16605,373 @@ describe('session.refresh', () => {
     ).toMatchInlineSnapshot(`"refresh-token-0"`)
   })
 
+  test("adopts another user's session that lands during the save of a refreshed session that the store refused at first, and runs the sign-in hooks", async () => {
+    const url = 'http://127.0.0.1:9'
+    const name = `tempo-id:session:["${url}","https://app.example.com",1337]`
+    const values = new Map<string, string>()
+    // The record of another user's sign-in, which another process saves without the lock.
+    const other = new Map<string, string>()
+    await DeviceStore.create({
+      deleteItemAsync: () => Promise.resolve(),
+      getItemAsync: () => Promise.resolve(null),
+      setItemAsync(key, value) {
+        other.set(key, value)
+        return Promise.resolve()
+      },
+    }).setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token-9',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-token-9',
+          user: { email: 'other@example.com', id: 'user_2' },
+        }),
+      },
+      version: 0,
+    })
+    const [otherKey, otherValue] = [...other][0]!
+    let locked = false
+    // While set, the next read of the earlier session lands the other user's record after it.
+    let lands = false
+    const store = DeviceStore.create({
+      deleteItemAsync(key) {
+        values.delete(key)
+        return Promise.resolve()
+      },
+      getItemAsync(key) {
+        const value = values.get(key) ?? null
+        if (lands && value?.includes('refresh-token-0')) {
+          lands = false
+          values.set(otherKey!, otherValue!)
+        }
+        return Promise.resolve(value)
+      },
+      setItemAsync(key, value) {
+        if (locked)
+          return Promise.reject(new Error('User interaction is not allowed.'))
+        values.set(key, value)
+        return Promise.resolve()
+      },
+    })
+    const signIns: string[] = []
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      fetch() {
+        locked = true
+        return Promise.resolve(
+          Response.json({
+            access_token: 'access-token-1',
+            expires_in: 3600,
+            refresh_token: 'refresh-token-1',
+            token_type: 'Bearer',
+          }),
+        )
+      },
+      plugins: [
+        Plugin.from({
+          hooks: {
+            afterSignIn(_, session) {
+              signIns.push(Session.subject(session))
+            },
+          },
+          id: 'probe',
+        }),
+      ],
+      store,
+      url,
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token-0',
+          expiresAt: Date.now() - 1_000,
+          refreshToken: 'refresh-token-0',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+    await accounts.session.refresh().catch(() => undefined)
+    locked = false
+    lands = true
+    signIns.length = 0
+
+    await accounts.session.accessToken()
+    const subject = await expect
+      .poll(() => accounts.session.status.get().session?.user?.id)
+      .toBe('user_2')
+      .then(
+        () => 'user_2',
+        () => accounts.session.status.get().session?.user?.id,
+      )
+    await expect
+      .poll(() => signIns.length)
+      .toBe(1)
+      .catch(() => undefined)
+
+    expect({ signIns, subject }).toMatchInlineSnapshot(`
+      {
+        "signIns": [
+          "user_2",
+        ],
+        "subject": "user_2",
+      }
+    `)
+  })
+
+  test('saves no refreshed session while the read of the revoked refresh tokens fails, and saves it at a later read', async () => {
+    const url = 'http://127.0.0.1:9'
+    const name = `tempo-id:session:["${url}","https://app.example.com",1337]`
+    const values = new Map<string, string>()
+    let locked = false
+    let failing = false
+    let reads = 0
+    const store = DeviceStore.create({
+      deleteItemAsync(key) {
+        values.delete(key)
+        return Promise.resolve()
+      },
+      getItemAsync(key) {
+        if (key.includes('revoked')) {
+          reads += 1
+          if (failing)
+            return Promise.reject(new Error('User interaction is not allowed.'))
+        }
+        return Promise.resolve(values.get(key) ?? null)
+      },
+      setItemAsync(key, value) {
+        if (locked)
+          return Promise.reject(new Error('User interaction is not allowed.'))
+        values.set(key, value)
+        return Promise.resolve()
+      },
+    })
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      fetch() {
+        locked = true
+        return Promise.resolve(
+          Response.json({
+            access_token: 'access-token-1',
+            expires_in: 3600,
+            refresh_token: 'refresh-token-1',
+            token_type: 'Bearer',
+          }),
+        )
+      },
+      store,
+      url,
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token-0',
+          expiresAt: Date.now() - 1_000,
+          refreshToken: 'refresh-token-0',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+    await accounts.session.refresh().catch(() => undefined)
+    locked = false
+    failing = true
+    const saved = async () =>
+      (
+        (await store.getItem(name)) as {
+          state: { session?: { refreshToken?: string } }
+        }
+      ).state.session?.refreshToken
+    const before = reads
+
+    await accounts.session.accessToken()
+    await expect.poll(() => reads).toBeGreaterThan(before)
+    // A read during the first save starts the next one, which reads the digests after it ends.
+    await accounts.session.accessToken()
+    await expect.poll(() => reads).toBeGreaterThan(before + 1)
+    const kept = await saved()
+    failing = false
+    await accounts.session.accessToken()
+    const later = await expect
+      .poll(saved, { timeout: 1_000 })
+      .toBe('refresh-token-1')
+      .then(saved, saved)
+
+    expect({ kept, later }).toMatchInlineSnapshot(`
+      {
+        "kept": "refresh-token-0",
+        "later": "refresh-token-1",
+      }
+    `)
+  })
+
+  test("sends the refresh token again at a page's load, and saves the tokens, when an earlier page left before the answer of its refresh", async () => {
+    // Tempo ID rotated the token of the earlier page, and returns the same tokens for 30 seconds.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import { Bytes, Hash } from 'ox'",
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          "globalThis.document = { cookie: '' }",
+          'const name = \'tempo-id:session:["http://127.0.0.1:9","tempo-wallet",1337]\'',
+          // Loads a page whose store holds a send of `age` milliseconds ago without an answer.
+          'async function load(age) {',
+          '  const store = Store.memory()',
+          "  await store.setItem(name, { state: { session: Session.from({ accessToken: 'access-token-0', expiresAt: Date.now() + 3600000, refreshToken: 'refresh-token-0', user: { email: 'user@example.com', id: 'user_1' } }) }, version: 0 })",
+          "  const from = Hash.sha256(Bytes.fromString('refresh-token-0'), { as: 'Hex' })",
+          "  if (age !== undefined) await store.setItem(name + ':rotated', [{ at: Date.now() - age, from, id: 'page-1', sentAt: Date.now() - age }])",
+          '  const requests = []',
+          '  const accounts = Accounts.create({',
+          '    chain: 1337,',
+          "    clientId: 'tempo-wallet',",
+          '    fetch: async (input, init) => {',
+          "      requests.push(new URL(String(input)).pathname + ' ' + new URLSearchParams(String(init.body)).get('refresh_token'))",
+          "      return Response.json({ access_token: 'access-token-1', expires_in: 3600, refresh_token: 'refresh-token-1', token_type: 'Bearer' })",
+          '    },',
+          '    store,',
+          "    url: 'http://127.0.0.1:9',",
+          '  })',
+          '  const refreshed = new Promise((resolve) => {',
+          '    accounts.session.status.subscribe((status) => {',
+          "      if (status.session?.refreshToken === 'refresh-token-1') resolve()",
+          '    })',
+          '  })',
+          // Only the page's load runs, with no call that sends a token. The bound ends a page that
+          // sends nothing.
+          '  await accounts.session.get()',
+          '  const { promise: bound, resolve } = Promise.withResolvers()',
+          "  AbortSignal.timeout(1000).addEventListener('abort', resolve)",
+          '  await Promise.race([refreshed, bound])',
+          // A refresh in progress holds the lock until its save.
+          "  await navigator.locks.request(name + ':exclusive', () => {})",
+          '  const { state } = await store.getItem(name)',
+          '  return { requests, saved: state.session.refreshToken, status: accounts.session.status.get().status }',
+          '}',
+          'const interrupted = await load(5000)',
+          'const none = await load(undefined)',
+          'const passed = await load(60000)',
+          'console.log(JSON.stringify({ interrupted, none, passed }))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text, timeout: 15_000 },
+    )
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "interrupted": {
+          "requests": [
+            "/oauth2/token refresh-token-0",
+          ],
+          "saved": "refresh-token-1",
+          "status": "signedIn",
+        },
+        "none": {
+          "requests": [],
+          "saved": "refresh-token-0",
+          "status": "signedIn",
+        },
+        "passed": {
+          "requests": [],
+          "saved": "refresh-token-0",
+          "status": "signedIn",
+        },
+      }
+    `)
+  }, 20_000)
+
+  test("sends no refresh token at a page's load when the replay window of the earlier page's send passes, or a successor replaces the token, while the page waits for the lock", async () => {
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import { Bytes, Hash } from 'ox'",
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          "globalThis.document = { cookie: '' }",
+          'const name = \'tempo-id:session:["http://127.0.0.1:9","tempo-wallet",1337]\'',
+          "const digest = (token) => Hash.sha256(Bytes.fromString(token), { as: 'Hex' })",
+          // Loads a page whose store holds a send of `age` milliseconds ago without an answer. Another
+          // tab holds the lock, and runs `during` once the page read the rotations.
+          'async function load(age, during) {',
+          '  const memory = Store.memory()',
+          '  const { promise: read, resolve: onRead } = Promise.withResolvers()',
+          '  const store = Store.from({ ...memory, async getItem(key) { const value = await memory.getItem(key); if (key === name + ":rotated") onRead(); return value } })',
+          "  await store.setItem(name, { state: { session: Session.from({ accessToken: 'access-token-0', expiresAt: Date.now() + 3600000, refreshToken: 'refresh-token-0', user: { email: 'user@example.com', id: 'user_1' } }) }, version: 0 })",
+          '  const sentAt = Date.now() - age',
+          "  await store.setItem(name + ':rotated', [{ at: sentAt, from: digest('refresh-token-0'), id: 'page-1', sentAt }])",
+          "  const held = navigator.locks.request(name + ':exclusive', async () => { await read; await during(store, sentAt) })",
+          '  const requests = []',
+          '  const accounts = Accounts.create({',
+          '    chain: 1337,',
+          "    clientId: 'tempo-wallet',",
+          '    fetch: async (input, init) => {',
+          "      requests.push(new URL(String(input)).pathname + ' ' + new URLSearchParams(String(init.body)).get('refresh_token'))",
+          "      return Response.json({ access_token: 'access-token-2', expires_in: 3600, refresh_token: 'refresh-token-2', token_type: 'Bearer' })",
+          '    },',
+          '    store,',
+          "    url: 'http://127.0.0.1:9',",
+          '  })',
+          '  await accounts.session.get()',
+          '  await held',
+          // The bound ends a page that sends nothing.
+          '  await new Promise((resolve) => AbortSignal.timeout(1000).addEventListener("abort", resolve))',
+          "  await navigator.locks.request(name + ':exclusive', () => {})",
+          '  return requests',
+          '}',
+          // The other tab holds the lock until the window of the send passes.
+          'const late = await load(19500, async (_, sentAt) => {',
+          '  while (Date.now() - sentAt <= 20100) await new Promise((resolve) => setTimeout(resolve, 50))',
+          '})',
+          // The other tab's refresh of the token records its rotation, and fails to save the session.
+          'const replaced = await load(5000, async (store) => {',
+          "  await store.setItem(name + ':rotated', [{ at: Date.now(), expiresAt: Date.now() + 3600000, from: digest('refresh-token-0'), to: 'refresh-token-1' }])",
+          '})',
+          'console.log(JSON.stringify({ late, replaced }))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text, timeout: 15_000 },
+    )
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "late": [],
+        "replaced": [],
+      }
+    `)
+  }, 20_000)
+
   test("sends the saved refresh token, and no recorded successor, when the store's lock rejects", async () => {
     // The program runs without Web Locks, as in React Native, so only the store's lock serializes the
     // refreshes. A lock that rejects can belong to a refresh that still saves the successor's session.

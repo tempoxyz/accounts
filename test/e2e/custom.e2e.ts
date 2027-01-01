@@ -160,8 +160,10 @@ test.describe('custom', () => {
     expect(session.state).toBe('fulfilled')
 
     await test.step('starts both reads of the store before either answers', async () => {
-      // Each read of the stored chain and of the stored session, and each answer, in order, as
-      // `get <kind>` and `done <kind>`. Both reads leave at the instance's creation, before a mount.
+      // Each read of the stored chain, the stored session, and its rotations, and each answer, in
+      // order, as `get <kind>` and `done <kind>`. The first two reads leave at the instance's
+      // creation, before a mount. The read of the rotations follows the session in the background,
+      // and shows whether the user left a page during a refresh.
       await page.addInitScript(() => {
         const reads: string[] = []
         Object.assign(window, { reads })
@@ -173,7 +175,11 @@ test.describe('custom', () => {
               const request = Reflect.apply(get, store, args)
               const name = String(args[0])
               if (!name.startsWith('tempo-id:session:')) return request
-              const kind = name.endsWith(':chain') ? 'chain' : 'session'
+              const kind = (() => {
+                if (name.endsWith(':chain')) return 'chain'
+                if (name.endsWith(':rotated')) return 'rotations'
+                return 'session'
+              })()
               reads.push(`get ${kind}`)
               request.addEventListener('success', () =>
                 reads.push(`done ${kind}`),
@@ -187,9 +193,16 @@ test.describe('custom', () => {
       await page.reload()
 
       await expect(page.locator('#history')).toHaveText('pending signedIn')
-      expect(
-        await page.evaluate(() => (window as { reads?: string[] }).reads),
-      ).toEqual(['get chain', 'get session', 'done chain', 'done session'])
+      await expect
+        .poll(() => page.evaluate(() => (window as { reads?: string[] }).reads))
+        .toEqual([
+          'get chain',
+          'get session',
+          'done chain',
+          'done session',
+          'get rotations',
+          'done rotations',
+        ])
       expect(requests).toEqual([])
       await capture('restored')
     })
