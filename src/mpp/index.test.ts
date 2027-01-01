@@ -23,6 +23,7 @@ import {
   createClient,
   custom,
   decodeFunctionData,
+  defineChain,
   encodeAbiParameters,
   encodeErrorResult,
   encodeEventTopics,
@@ -33,6 +34,7 @@ import {
   zeroAddress,
 } from 'viem'
 import { Abis, Addresses } from 'viem/tempo'
+import { tempoModerato } from 'viem/tempo/chains'
 import { describe, expect, onTestFinished, test, vi } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as Guest from '../actions/guest.js'
@@ -4235,6 +4237,79 @@ describe('mpp', () => {
         "events": [
           "abort at eth_fillTransaction",
         ],
+      }
+    `)
+  })
+
+  test("reads no receipt and sends no credential of a charge in `push` mode whose signal aborts before the send with a reason that resembles the node's receipt timeout", async () => {
+    const reason = new RpcRequestError({
+      body: {},
+      error: { code: 4, data: `0x${'ab'.repeat(32)}`, message: 'timeout' },
+      url: '',
+    })
+    const controller = new AbortController()
+    const methods: string[] = []
+    const node = fill()({ retryCount: 0 })
+    const endpoint = repriced({ amounts: ['0.01'] })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      plugins: [
+        viem({
+          chain: defineChain({
+            ...tempoModerato,
+            serializers: {
+              ...tempoModerato.serializers,
+              // Viem calls it with the signed transaction, just before the send.
+              transactionEnvelope: (parameters) => {
+                controller.abort(reason)
+                return tempoModerato.serializers.transactionEnvelope(
+                  parameters as never,
+                )
+              },
+            },
+          }),
+          transport: custom(
+            {
+              request(request) {
+                methods.push(request.method)
+                return node.request(request)
+              },
+            },
+            { retryCount: 0 },
+          ),
+        }),
+        mpp({ fetch: endpoint.fetch }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+    const fixed = session({ expiry: 3600 })
+
+    const error = await accounts
+      .mpp({ mode: 'push', session: fixed })
+      .fetch('http://mpp.test/fortune', { signal: controller.signal })
+      .catch((error: unknown) => error)
+    // The next charge of the access key waits until the aborted one settles.
+    const paid = await accounts
+      .mpp({ mode: 'pull', session: fixed })
+      .fetch('http://mpp.test/fortune')
+
+    expect({
+      amounts: endpoint.amounts,
+      methods,
+      reason: error === reason,
+      status: paid.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "amounts": [
+          "10000",
+        ],
+        "methods": [
+          "eth_fillTransaction",
+          "eth_fillTransaction",
+        ],
+        "reason": true,
+        "status": 200,
       }
     `)
   })
