@@ -82,7 +82,12 @@ describe('viem', () => {
     expect(keys).toMatchInlineSnapshot(`[]`)
   })
 
-  test.each(['sign-in', 'sign-out', 'sign-out during a read'] as const)(
+  test.each([
+    'sign-in',
+    'sign-in with another access key',
+    'sign-out',
+    'sign-out during a read',
+  ] as const)(
     "signs nothing in a page without `BroadcastChannel` after another tab's %s",
     async (change) => {
       // Each instance stands for a tab on the origin's store, which has no `connect`, as IndexedDB. A
@@ -104,8 +109,7 @@ describe('viem', () => {
             'delete globalThis.BroadcastChannel',
             "globalThis.document = { cookie: '' }",
             "globalThis.location = new URL('https://app.example.com/')",
-            'const session = (id) => {',
-            '  const owner = Secp256k1.randomPrivateKey()',
+            'const session = (id, owner = Secp256k1.randomPrivateKey()) => {',
             '  const privateKey = Secp256k1.randomPrivateKey()',
             "  const authorization = KeyAuthorization.from({ address: Address.fromPublicKey(Secp256k1.getPublicKey({ privateKey })), chainId: 42431n, expiry: Math.floor(Date.now() / 1000) + 3600, type: 'secp256k1' })",
             '  const signature = Secp256k1.sign({ payload: KeyAuthorization.getSignPayload(authorization), privateKey: owner })',
@@ -136,7 +140,8 @@ describe('viem', () => {
             '  setItem: (key, value) => memory.setItem(key, value),',
             '})',
             'const save = (session) => store.setItem(name, { state: { session }, version: 0 })',
-            "const user = session('user_1')",
+            'const owner = Secp256k1.randomPrivateKey()',
+            "const user = session('user_1', owner)",
             'await save(user)',
             'const create = async () => {',
             '  const accounts = Accounts.create({',
@@ -166,15 +171,16 @@ describe('viem', () => {
             "  message: (accounts) => accounts.viem.signMessage({ message: 'hello' }),",
             '  // The transaction names each field that a fill returns, so its signature follows at once.',
             '  transaction: (accounts) => accounts.viem.sendTransaction({ calls: [{ to: accounts.viem.account.address }], chainId: 42431, gas: 100_000n, maxFeePerGas: 1n, maxPriorityFeePerGas: 1n, nonce: 1, nonceKey: 0n }),',
+            "  voucher: (accounts) => accounts.viem.account.signVoucher({ chainId: 42431, channel: '0x' + '11'.repeat(32), cumulativeAmount: 1n }),",
             '}',
             'const first = await create()',
-            'const tabs = { message: await create(), transaction: await create() }',
+            'const tabs = { message: await create(), transaction: await create(), voucher: await create() }',
             'const run = async (kind) => {',
             '  const { name } = await signs[kind](tabs[kind]).then(() => ({ name: null }), (error) => error.cause ?? error)',
             '  const { session: held, status } = tabs[kind].session.status.get()',
             '  return { error: name, status, user: held?.user.id ?? null }',
             '}',
-            "const before = [await run('message'), await run('transaction'), sends]",
+            "const before = [await run('message'), await run('transaction'), await run('voucher'), sends]",
             '// Another signature of the tab adopts the later tokens of another tab during the read of `kind`,',
             '// and the other tab signs out before that read completes.',
             'const overlap = async (kind) => {',
@@ -193,8 +199,18 @@ describe('viem', () => {
             `const change = ${JSON.stringify(change)}`,
             "if (change === 'sign-out') await first.signOut()",
             "if (change === 'sign-in') await save(session('user_2'))",
-            "const signing = change === 'sign-out during a read' ? overlap : run",
-            "const after = [await signing('message'), await signing('transaction'), sends]",
+            '// The user of a tab signs in again while a signature of that tab reads the store.',
+            'const renewed = async (kind) => {',
+            '  await save(user)',
+            '  const read = gate()',
+            '  const pending = run(kind)',
+            '  await read.started.promise',
+            "  await save(session('user_1', owner))",
+            '  read.release.resolve()',
+            '  return await pending',
+            '}',
+            "const signing = change === 'sign-out during a read' ? overlap : change === 'sign-in with another access key' ? renewed : run",
+            "const after = [await signing('message'), await signing('transaction'), await signing('voucher'), sends]",
             'process.stdout.write(JSON.stringify({ after, before }))',
             'process.exit(0)',
           ].join('\n'),
@@ -211,10 +227,15 @@ describe('viem', () => {
       if (result.status !== 0) throw new Error(result.stderr)
 
       const answer = JSON.parse(result.stdout) as unknown
-      if (change !== 'sign-in')
+      if (change === 'sign-out' || change === 'sign-out during a read')
         expect(answer).toMatchInlineSnapshot(`
           {
             "after": [
+              {
+                "error": "Accounts.SignedOutError",
+                "status": "signedOut",
+                "user": null,
+              },
               {
                 "error": "Accounts.SignedOutError",
                 "status": "signedOut",
@@ -238,32 +259,6 @@ describe('viem', () => {
                 "status": "signedIn",
                 "user": "user_1",
               },
-              1,
-            ],
-          }
-        `)
-      else
-        expect(answer).toMatchInlineSnapshot(`
-          {
-            "after": [
-              {
-                "error": "Plugins.viem.AccountChangedError",
-                "status": "signedIn",
-                "user": "user_2",
-              },
-              {
-                "error": "Plugins.viem.AccountChangedError",
-                "status": "signedIn",
-                "user": "user_2",
-              },
-              1,
-            ],
-            "before": [
-              {
-                "error": null,
-                "status": "signedIn",
-                "user": "user_1",
-              },
               {
                 "error": null,
                 "status": "signedIn",
@@ -273,6 +268,86 @@ describe('viem', () => {
             ],
           }
         `)
+      else if (change === 'sign-in') expect(answer).toMatchInlineSnapshot(`
+        {
+          "after": [
+            {
+              "error": "Plugins.viem.AccountChangedError",
+              "status": "signedIn",
+              "user": "user_2",
+            },
+            {
+              "error": "Plugins.viem.AccountChangedError",
+              "status": "signedIn",
+              "user": "user_2",
+            },
+            {
+              "error": "Plugins.viem.AccountChangedError",
+              "status": "signedIn",
+              "user": "user_2",
+            },
+            1,
+          ],
+          "before": [
+            {
+              "error": null,
+              "status": "signedIn",
+              "user": "user_1",
+            },
+            {
+              "error": null,
+              "status": "signedIn",
+              "user": "user_1",
+            },
+            {
+              "error": null,
+              "status": "signedIn",
+              "user": "user_1",
+            },
+            1,
+          ],
+        }
+      `)
+      else expect(answer).toMatchInlineSnapshot(`
+        {
+          "after": [
+            {
+              "error": "Plugins.viem.AccountChangedError",
+              "status": "signedIn",
+              "user": "user_1",
+            },
+            {
+              "error": "Plugins.viem.AccountChangedError",
+              "status": "signedIn",
+              "user": "user_1",
+            },
+            {
+              "error": "Plugins.viem.AccountChangedError",
+              "status": "signedIn",
+              "user": "user_1",
+            },
+            1,
+          ],
+          "before": [
+            {
+              "error": null,
+              "status": "signedIn",
+              "user": "user_1",
+            },
+            {
+              "error": null,
+              "status": "signedIn",
+              "user": "user_1",
+            },
+            {
+              "error": null,
+              "status": "signedIn",
+              "user": "user_1",
+            },
+            1,
+          ],
+        }
+      `)
     },
   )
 

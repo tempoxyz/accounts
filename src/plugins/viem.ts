@@ -2643,8 +2643,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * of a guest session's key pair, in a browser where `Api.unheard` holds. Another tab's
        * sign-out reaches the instance only through that read, which also empties its session. The
        * signature then rejects with `Accounts.SignedOutError`, or with {@link AccountChangedError}
-       * after another user's sign-in. A failed read keeps the instance's session. An owner's passkey
-       * asks the user at each signature, and needs the click that asked for it, so it reads nothing.
+       * after another user's sign-in, or after one of the same user with another access key. A failed
+       * read keeps the instance's session. An owner's passkey asks the user at each signature, and needs the click that asked for it, so it reads nothing.
        */
       function reread(
         account: LocalAccount | undefined,
@@ -2665,12 +2665,24 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             const latest = Session.same(held, session)
               ? accountOf(held, chainId)
               : undefined
-            if (!latest || !Address.isEqual(latest.address, account.address))
+            if (
+              !latest ||
+              !Address.isEqual(latest.address, account.address) ||
+              (latest as Partial<Account.AccessKeyAccount>).accessKeyAddress !==
+                (account as Partial<Account.AccessKeyAccount>).accessKeyAddress
+            )
               throw new AccountChangedError()
             return await sign(...args)
           }
+        // Viem's own signatures of a voucher and a key authorization call no other method here.
+        const { signKeyAuthorization, signVoucher } =
+          account as Partial<Account.RootAccount>
         return {
           ...account,
+          ...(signKeyAuthorization
+            ? { signKeyAuthorization: verified(signKeyAuthorization) }
+            : {}),
+          ...(signVoucher ? { signVoucher: verified(signVoucher) } : {}),
           ...(account.sign ? { sign: verified(account.sign) } : {}),
           signMessage: verified(account.signMessage),
           signTransaction: verified(account.signTransaction),
