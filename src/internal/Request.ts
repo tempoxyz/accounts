@@ -11,6 +11,7 @@ import {
   RequestError,
 } from '../Accounts.js'
 import type * as Funding from './Funding.js'
+import * as PageStore from './PageStore.js'
 import * as Pending from './Pending.js'
 import * as Permissions from './Permissions.js'
 import * as Api from './Api.js'
@@ -714,14 +715,16 @@ export declare namespace keyAuthorization {
  * Returns `guest=offer` for a sign-in request of an instance with `guest: true`, so Tempo ID's
  * sign-in page offers "Continue as guest". A request with a challenge offers one only with
  * `guest: true`, whose caller signs the challenge with the guest key pair, such as for the `siwe`
- * plugin. `guest: false` offers none. Returns none otherwise.
+ * plugin. `guest: false` offers none. A store that keeps its values only in the page offers none
+ * either, since `Actions.guest.session` refuses it. Returns none otherwise.
  */
 export function guestParameters(
-  auth: Pick<Config, 'guest'>,
+  auth: Pick<Config, 'guest' | 'store'>,
   options: guestParameters.Options,
 ): Record<string, string> {
   const { challenge, guest } = options
   if (auth.guest !== true || guest === false) return {}
+  if (PageStore.is(auth.store)) return {}
   if (challenge !== undefined && guest !== true) return {}
   return { guest: 'offer' }
 }

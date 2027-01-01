@@ -235,7 +235,7 @@ With `guest: true`, each sign-in plugin offers Continue as guest, and resolves w
 
 Outside a browser, <SourceLink name="create" path="src/stores/File.ts">`Store.file`</SourceLink> keeps the key pair in a file that only the user reads. The `expo` preset keeps it in the secure store of the device.
 
-A store that other parties read, such as <SourceLink name="create" path="src/stores/Postgres.ts">`Store.postgres`</SourceLink>, refuses the key pair. So does <SourceLink name="create" path="src/stores/Memory.ts">`Store.memory`</SourceLink> in a page, since a reload loses the funds.
+A store that other parties read, such as <SourceLink name="create" path="src/stores/Postgres.ts">`Store.postgres`</SourceLink>, refuses the key pair. So does <SourceLink name="create" path="src/stores/Memory.ts">`Store.memory`</SourceLink> in a page, since a reload loses the funds. The page then shows no Continue as guest, nor does one whose browser blocks the site's data.
 
 ```ts [tempo.config.ts]
 import { Accounts, Store } from 'accounts'
