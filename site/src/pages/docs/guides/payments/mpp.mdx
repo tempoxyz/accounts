@@ -41,7 +41,7 @@ bun add accounts mppx react react-dom viem
 
 ### Create the instance
 
-The access key's limit caps the sum of the charges. The <SourceLink name="mpp" path="src/mpp/index.ts">`mpp`</SourceLink> plugin adds <SourceLink name="mpp.fetch" path="src/mpp/index.ts">`accounts.fetch`</SourceLink>, which works the same in a CLI, with the session of the <SourceLink name="device" path="src/plugins/device.ts">`device`</SourceLink> plugin.
+The access key's limit caps the sum of the charges. An endpoint can offer a charge in several stablecoins. In a CLI or on a backend, if no limit covers the first one, the payer pays the first one that a limit covers, at no higher amount. The <SourceLink name="mpp" path="src/mpp/index.ts">`mpp`</SourceLink> plugin adds <SourceLink name="mpp.fetch" path="src/mpp/index.ts">`accounts.fetch`</SourceLink>, which works the same in a CLI, with the session of the <SourceLink name="device" path="src/plugins/device.ts">`device`</SourceLink> plugin.
 
 The plugin pays on the chain and the transport of the <SourceLink name="viem" path="src/plugins/viem.ts">`viem`</SourceLink> plugin, or of Tempo's own RPC without one. For a local node, [Use another Tempo ID or chain](/docs/guides/viem#use-another-tempo-id-or-chain) sets both.
 
