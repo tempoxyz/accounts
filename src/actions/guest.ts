@@ -32,6 +32,7 @@ import { token as TokenActions } from 'viem/tempo/actions'
 import { type Config, RequestError, SignedOutError } from '../Accounts.js'
 import * as Api from '../internal/Api.js'
 import * as GuestKey from '../internal/GuestKey.js'
+import * as PageStore from '../internal/PageStore.js'
 import * as Payment from '../internal/PaymentFields.js'
 import * as SiteStorage from '../internal/SiteStorage.js'
 import * as Permissions from '../Permissions.js'
@@ -1790,7 +1791,7 @@ async function advance(store: Store, options: create.Options): Promise<number> {
  * as in Node, the process holds the store for its lifetime, so the store passes.
  */
 function persists(store: Store) {
-  if (store.local && typeof document !== 'undefined')
+  if (PageStore.is(store))
     throw new Error(
       'Invalid `store`: it keeps the guest account only in the page, which a page load loses with its funds. Use a store that persists, such as the default IndexedDB store.',
     )

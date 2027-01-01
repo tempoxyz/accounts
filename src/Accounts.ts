@@ -49,6 +49,7 @@ import * as InstanceChain from './internal/InstanceChain.js'
 import * as InternalSession from './internal/Session.js'
 import * as SessionHint from './internal/SessionHint.js'
 import type * as KeySet from './internal/KeySet.js'
+import * as PageStore from './internal/PageStore.js'
 import type * as Payment from './internal/Payment.js'
 import * as PaymentFields from './internal/PaymentFields.js'
 import * as PopupWindow from './internal/PopupWindow.js'
@@ -627,7 +628,9 @@ export type Config = {
   /**
    * Whether the instance holds a guest session: a root Tempo Account whose owner is a P256 key pair in
    * the instance's store, with no Tempo ID sign-in. `true` adds `guest=offer` to each sign-in
-   * request, so Tempo ID's sign-in page offers "Continue as guest". With a guest session, `pay`,
+   * request, so Tempo ID's sign-in page offers "Continue as guest". A page offers none on a store
+   * that a page load empties, such as `Store.memory`, or where the browser denies the page storage,
+   * since the load would lose the key pair and its funds. With a guest session, `pay`,
    * transactions, and MPP payments sign with the key pair. `false` or absent, the instance holds no
    * guest session, and reads a stored guest session as signed out. The guest account's key pair stays in
    * the store.
@@ -3658,12 +3661,14 @@ export function create<
           typeof document !== 'undefined' ? parameters.signal : undefined,
         )
       // A plugin's challenge, such as the `siwe` plugin's, signs the user in with the payment, which
-      // a guest account cannot, so the payment offers no guest session. The offer's change starts
+      // a guest account cannot, so the payment offers no guest session. A store that only the page
+      // holds keeps no guest account, so it offers none either. The offer's change starts
       // before the first await, so a sign-out during the load or the read of the stored session
       // overtakes the whole payment, also a later selection of Continue as guest.
       const offered =
         parameters.challenge === undefined &&
         config.guest &&
+        !PageStore.is(config.store) &&
         !fixed &&
         parameters.account === undefined &&
         context.challenge() === undefined
