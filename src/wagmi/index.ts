@@ -529,13 +529,16 @@ export declare namespace tempoId {
  * optional peer dependency of `accounts`, so an app with wagmi installs it beside the package.
  *
  * `accounts.wagmi({ … })` returns a config with overrides, such as `ssr` or more connectors.
- * Without `connectors`, the config holds only Tempo ID.
+ * Without `connectors`, the config holds only Tempo ID. A server that renders the page has no page
+ * origin, so the instance needs `clientId` there.
  *
  * The connector is the one that {@link tempoId} returns, over the app's own instance. `connect`
  * signs in with the first plugin that signs in without input, and `disconnect` signs out. A sign-in
  * or sign-out through the instance connects or disconnects wagmi. The connector throws the errors
  * of {@link tempoId}.
  *
+ * @throws {Accounts.ClientIdRequiredError} From `Accounts.create` outside a browser without
+ *   `clientId`, such as at a server render.
  * @throws {Error} From `Accounts.create`, when the instance's `chainId` is not a Tempo chain and
  *   the Viem client's options name no `chain` of that ID.
  *
@@ -695,7 +698,12 @@ export declare namespace wagmi {
      * import { Accounts } from 'accounts'
      * import { wagmi } from 'accounts/wagmi'
      *
-     * const accounts = Accounts.create({ plugins: [wagmi()] })
+     * const accounts = Accounts.create({
+     *   // A server that renders the page has no page origin.
+     *   clientId:
+     *     typeof window === 'undefined' ? 'https://app.example' : undefined,
+     *   plugins: [wagmi()],
+     * })
      *
      * const config = accounts.wagmi({ ssr: true })
      * ```

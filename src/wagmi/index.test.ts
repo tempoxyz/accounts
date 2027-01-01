@@ -5907,6 +5907,49 @@ describe('wagmi', () => {
     `)
   })
 
+  test("creates the config of the guide's server render outside a browser", async () => {
+    const root = Path.join(import.meta.dirname, '../..')
+    const guide = await Fs.readFile(
+      Path.join(root, 'site/src/pages/docs/guides/wagmi.mdx'),
+      'utf8',
+    )
+    const code = guide
+      .split('### Render on a server')[1]
+      ?.split('```ts [tempo.config.ts]\n')[1]
+      ?.split('```')[0]
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() => Fs.rm(directory, { recursive: true }))
+    const file = Path.join(directory, 'tempo.config.mjs')
+    // The guide's file imports the package by name, which resolves to its source here.
+    const sources: Record<string, string> = {
+      accounts: Path.join(root, 'src/index.ts'),
+      'accounts/wagmi': Path.join(root, 'src/wagmi/index.ts'),
+    }
+    const build = await rolldown({
+      input: 'entry',
+      onLog: () => undefined,
+      platform: 'node',
+      plugins: [
+        {
+          load: (id) =>
+            id === 'entry' ? { code: code ?? '', moduleType: 'ts' } : undefined,
+          name: 'entry',
+          resolveId: (id) => (id === 'entry' ? id : sources[id]),
+        },
+      ],
+    })
+    await build.write({ codeSplitting: false, file, format: 'esm' })
+    await build.close()
+
+    const status = await import(/* @vite-ignore */ file).then(
+      (module: { accounts: { wagmi: wagmi.Namespace } }) =>
+        module.accounts.wagmi({ ssr: true }).state.status,
+      (error: Error) => error.name,
+    )
+
+    expect(status).toMatchInlineSnapshot(`"disconnected"`)
+  })
+
   test("shows wagmi's stored connection at the mount of a provider in a later task, on a local chain", async () => {
     const owner = Secp256k1.randomPrivateKey()
     const account = Address.fromPublicKey(

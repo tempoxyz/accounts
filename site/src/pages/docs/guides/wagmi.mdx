@@ -311,6 +311,8 @@ export const accounts = Accounts.create({
 
 <SourceLink name="wagmi.wagmi" path="src/wagmi/index.ts">`accounts.wagmi`</SourceLink> called with overrides returns a new config, such as one with wagmi's `ssr` for a page that a server renders. A read without a call returns the default config.
 
+A server has no page origin, so the instance names the app's origin as its client ID there. In the browser, the client ID defaults to the page's origin.
+
 :::code-group
 
 ```tsx [Providers.tsx]
@@ -344,6 +346,7 @@ export const accounts = Accounts.create({
     limits: [{ limit: '100', token: 'ousd' }],
   }),
   chain: 'testnet',
+  clientId: typeof window === 'undefined' ? 'https://app.example' : undefined, // [!code hl]
   plugins: [wagmi()],
 })
 ```
