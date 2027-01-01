@@ -126,9 +126,10 @@ export function operations() {
   // The logout token's issue of each `end` in progress. A call with another cutoff reads the
   // session again once that call settles, since its own cutoff can decide otherwise.
   const endingIssuedAt = new Map<string, number | undefined>()
-  // The session IDs whose `end` in progress also ends the redirect sign-in. A callback in progress
-  // leaves its session to that `end`, which waits for it, so a failed revocation rejects the `end`.
-  const endingSignIn = new Set<string>()
+  // The last end of the redirect sign-in of each session ID whose `end` in progress also ends it. A
+  // callback in progress leaves its session to that `end`, which waits for it, so a failed revocation
+  // rejects the `end`. A call that joins the `end` records its own end after the last one.
+  const endingSignIn = new Map<string, SignInEnd>()
   // The session IDs whose `end` in progress sends no revocation, since a call with `revoke: false`
   // started or joined it. A call that joins after the revocation started cannot stop it.
   const unrevoked = new Set<string>()
@@ -304,9 +305,9 @@ export function create(
    */
   async function endSignIn(
     id: string,
-    options: { endedAt?: number | undefined; revoke: boolean },
+    options: { endedAt: number; revoke: boolean },
   ) {
-    const { endedAt = Date.now() } = options
+    const { endedAt } = options
     // A delayed write of an earlier end keeps the latest end.
     const record = (value: unknown) => {
       const stored = value as StoredEnd | null | undefined
@@ -1220,20 +1221,22 @@ export function create(
         // follows the write of the session. So the `end` finds the session, or the read finds the end.
         // A failed read can hide an end, so the callback keeps no session then either.
         const { startedAt } = options_redeem
-        const ended = await Promise.resolve()
-          .then(() => store.getItem(endedKey(id)))
-          .then(
-            (value) => {
-              const record = value as StoredEnd | null | undefined
-              if (!record || record.endedAt < startedAt) return undefined
-              const { unrevokedAt } = record
-              return {
-                error: new PendingNotFoundError(),
-                revoke: unrevokedAt === undefined || unrevokedAt < startedAt,
-              }
-            },
-            (error: unknown) => ({ error, revoke: true }),
-          )
+        const readEnd = () =>
+          Promise.resolve()
+            .then(() => store.getItem(endedKey(id)))
+            .then(
+              (value) => {
+                const record = value as StoredEnd | null | undefined
+                if (!record || record.endedAt < startedAt) return undefined
+                const { unrevokedAt } = record
+                return {
+                  error: new PendingNotFoundError(),
+                  revoke: unrevokedAt === undefined || unrevokedAt < startedAt,
+                }
+              },
+              (error: unknown) => ({ error, revoke: true }),
+            )
+        const ended = await readEnd()
         // The waiting `end` of this process finds the session, and revokes and deletes it.
         if (endingSignIn.has(id)) throw new PendingNotFoundError()
         if (!ended) return viewTempoId(stored, id)
@@ -1260,7 +1263,10 @@ export function create(
                 ),
               )
           } finally {
-            if (ended.revoke && refreshToken)
+            // An end with `revoke: false` can join the recorded one after the first read, and that read
+            // can have failed, so the record decides again.
+            const latest = ended.revoke ? await readEnd() : ended
+            if ((latest ?? ended).revoke && refreshToken)
               await Api.revoke(auth, { refreshToken }).catch(() => undefined)
           }
         })
@@ -1301,22 +1307,28 @@ export function create(
             ])
           return inProgress.catch(() => undefined).then(run)
         }
-        const suppressing = options.revoke === false && !unrevoked.has(id)
         if (options.revoke === false) unrevoked.add(id)
+        const endedAt = Date.now()
+        const revoke = options.revoke !== false
         if (inProgress) {
-          if (!suppressing || !endingSignIn.has(id)) return inProgress
-          // The record of the end in progress asks for a revocation, and a callback of another process
-          // reads only the record, so this call records its own end after it.
-          const endedAt = Date.now()
-          return inProgress.then(
-            async (result) => {
-              const unrecorded = await endSignIn(id, { endedAt, revoke: false })
+          const last = endingSignIn.get(id)
+          if (!last) return inProgress
+          // A callback of another process reads only the record, and a redirect can start after the end
+          // in progress, so this call records its own end. Its write follows the last one, since a store
+          // without `update` keeps the later write.
+          if (last.endedAt !== endedAt || (last.revoke && !revoke))
+            endingSignIn.set(id, {
+              endedAt,
+              recorded: last.recorded.then(() =>
+                endSignIn(id, { endedAt, revoke }),
+              ),
+              revoke: last.revoke && revoke,
+            })
+          const { recorded } = endingSignIn.get(id)!
+          return Promise.all([inProgress, recorded]).then(
+            ([result, unrecorded]) => {
               if (unrecorded) throw unrecorded.error
               return result
-            },
-            async (error: unknown) => {
-              await endSignIn(id, { endedAt, revoke: false })
-              throw error
             },
           )
         }
@@ -1330,9 +1342,10 @@ export function create(
           options.sid === undefined &&
           options.issuedAt === undefined &&
           sessionIdPattern.test(id)
-            ? endSignIn(id, { revoke: options.revoke !== false })
+            ? endSignIn(id, { endedAt, revoke })
             : undefined
-        if (signInEnded) endingSignIn.add(id)
+        if (signInEnded)
+          endingSignIn.set(id, { endedAt, recorded: signInEnded, revoke })
         const finish = async (): Promise<end.ReturnType> => {
           // The record lands before the read, so a callback of another process that stores its session
           // after the read finds the record.
@@ -2799,6 +2812,16 @@ type StoredEnd = {
   endedAt: number
   /** When the latest `end` with `revoke: false` started, in milliseconds. Absent without one. */
   unrevokedAt?: number | undefined
+}
+
+/** The end of the redirect sign-in of an ID whose `end` is in progress. */
+type SignInEnd = {
+  /** When the `end` started, in milliseconds. */
+  endedAt: number
+  /** Resolves once the store holds the record, or with the error of its failed write. */
+  recorded: Promise<{ error: unknown } | undefined>
+  /** Whether no call of the `end` had `revoke: false`. */
+  revoke: boolean
 }
 
 /** The key of a redirect in progress in the store. */

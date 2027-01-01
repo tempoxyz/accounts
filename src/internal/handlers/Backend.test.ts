@@ -2329,6 +2329,76 @@ describe('fetch', () => {
     `)
   })
 
+  test('sends no revocation for a callback when an end with `revoke: false` joins an end of another process, while either one waits for its turn on the store', async () => {
+    async function run(waiting: 'callback' | 'end') {
+      const memory = Store.memory()
+      const arrived = Promise.withResolvers<void>()
+      const gate = Promise.withResolvers<void>()
+      const token = Promise.withResolvers<void>()
+      const waits = Store.from({
+        ...memory,
+        async lock(key, fn, options) {
+          if (key === `tempo-id:end:${id}`) {
+            arrived.resolve()
+            await gate.promise
+          }
+          return memory.lock!(key, fn, options)
+        },
+      })
+      const { callback, id, other, own, requests } = await redirecting({
+        other: waiting === 'end' ? waits : memory,
+        own: waiting === 'callback' ? waits : memory,
+        token: () => token.promise,
+      })
+
+      const redeeming = callback()
+      await expect.poll(() => requests).toContain('/oauth2/token')
+      const ending = other.backend.end({ id })
+      if (waiting === 'callback') {
+        await ending
+        // The callback reads the record of the end, and then waits for its turn.
+        token.resolve()
+      }
+      await arrived.promise
+      const joining = other.backend.end({ id, revoke: false })
+      // The record of the second end lands while the first one still waits.
+      await expect
+        .poll(() => memory.getItem(`tempo-id:ended:${id}`))
+        .toHaveProperty('unrevokedAt')
+      if (waiting === 'end') {
+        token.resolve()
+        await redeeming
+      }
+      gate.resolve()
+      await Promise.all([ending, joining])
+      const { status } = await redeeming
+      const session = await own.backend.get({ id })
+      return { callback: status, requests, session }
+    }
+
+    expect({
+      callback: await run('callback'),
+      end: await run('end'),
+    }).toMatchInlineSnapshot(`
+      {
+        "callback": {
+          "callback": 400,
+          "requests": [
+            "/oauth2/token",
+          ],
+          "session": undefined,
+        },
+        "end": {
+          "callback": 400,
+          "requests": [
+            "/oauth2/token",
+          ],
+          "session": undefined,
+        },
+      }
+    `)
+  })
+
   test('ends a redirect whose start still pushes its authorization request, also a sealed one', async () => {
     async function run(options: { secret?: string | undefined }) {
       const gate = Promise.withResolvers<void>()
