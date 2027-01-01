@@ -386,10 +386,13 @@ describe('relay', () => {
       })
     })
     const controller = new AbortController()
-    const send = (method: string) =>
+    const send = (
+      method: string,
+      body = JSON.stringify({ id: 1, jsonrpc: '2.0', method, params: [] }),
+    ) =>
       accounts.relay.fetch(
         new Request('https://app.example/api/relay', {
-          body: JSON.stringify({ id: 1, jsonrpc: '2.0', method, params: [] }),
+          body,
           method: 'POST',
           signal: controller.signal,
         }),
@@ -398,15 +401,26 @@ describe('relay', () => {
     const fill = send('eth_fillTransaction')
     const sign = send('eth_signRawTransaction')
     const broadcast = send('eth_sendRawTransactionSync')
-    await expect.poll(() => held.size).toBe(3)
+    // The route reads the method of no body above 64 KiB, so such a request continues.
+    const large = send(
+      'account_getConfig',
+      JSON.stringify({
+        id: 1,
+        jsonrpc: '2.0',
+        method: 'account_getConfig',
+        params: ['0x'.padEnd(64 * 1_024, '0')],
+      }),
+    )
+    await expect.poll(() => held.size).toBe(4)
     controller.abort()
     await expect.poll(() => closed.length).toBe(2)
     const ended = closed.toSorted()
     held.get('eth_sendRawTransactionSync')!.writeHead(204).end()
+    held.get('account_getConfig')!.writeHead(204).end()
 
     expect({
       ended,
-      statuses: (await Promise.all([fill, sign, broadcast])).map(
+      statuses: (await Promise.all([fill, sign, broadcast, large])).map(
         (response) => response.status,
       ),
     }).toMatchInlineSnapshot(`
@@ -418,6 +432,7 @@ describe('relay', () => {
         "statuses": [
           503,
           503,
+          204,
           204,
         ],
       }

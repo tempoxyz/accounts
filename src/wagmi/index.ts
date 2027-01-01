@@ -426,7 +426,9 @@ export declare namespace tempoId {
      *   `invalid_dpop_proof` with status 400, and sends no request. Outside a browser, `isAuthorized`
      *   returns `false` for such a session, so wagmi's `reconnect` skips it, and `connect` signs
      *   in again. The user's denial, `access_denied` without a `reason`, throws
-     *   `UserRejectedRequestError` instead.
+     *   `UserRejectedRequestError` instead. A read without its response and body within 25 seconds
+     *   throws `server_error` with status 0, and the session stays, so the next `connect` reads the
+     *   account again with no sign-in.
      * @throws {ChainNotConfiguredError} With `chainId`, for a chain outside the config's `chains`.
      * @throws {Accounts.SupersededError} When a sign-out ends the session that the sign-in set, or
      *   overtakes the read of the Tempo Account, before `connect` returns. wagmi stays disconnected.

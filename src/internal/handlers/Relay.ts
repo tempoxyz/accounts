@@ -19,6 +19,12 @@ import * as Handler from '../Handler.js'
 const maxBodySize = 1_024 * 1_024
 
 /**
+ * The largest body whose method the Tempo API mode reads once its caller leaves, in bytes. A larger
+ * request continues, so a caller that leaves costs at most the parse of this size.
+ */
+const maxCancelableSize = 64 * 1_024
+
+/**
  * The methods that Viem's `withRelay` sends to a relay route, and the only ones that a route with
  * `verifier` relays.
  */
@@ -538,8 +544,12 @@ async function read(request: Request) {
   return bytes
 }
 
-/** Returns the `method` of the JSON-RPC request in `body`, or `undefined` for a batch or another body. */
+/**
+ * Returns the `method` of the JSON-RPC request in `body`, or `undefined` for a batch, another body,
+ * or a body above {@link maxCancelableSize}.
+ */
 function methodOf(body: Uint8Array) {
+  if (body.byteLength > maxCancelableSize) return undefined
   try {
     const { method } = JSON.parse(new TextDecoder().decode(body)) as {
       method?: unknown
@@ -618,8 +628,8 @@ async function jsonBody(response: Response, options: { signal: AbortSignal }) {
  * bytes with the API key. A redirect of the Tempo API receives no request, and the route answers
  * it with 503. A response without JSON, such as the error page of a gateway, also becomes a 503. If
  * its status is a 4xx, such as a gateway's 429, it keeps the status. If the caller leaves before the
- * response, the route ends a request of a {@link cancelable} method, so a Tempo API that never answers
- * holds no connection.
+ * response, the route ends a request of a {@link cancelable} method of at most
+ * {@link maxCancelableSize} bytes, so a Tempo API that never answers holds no connection.
  */
 function tempoApi(options: create.Options.TempoApi): Handler.Handler {
   const { apiKey, apiUrl = 'https://api.tempo.xyz', chainId } = options

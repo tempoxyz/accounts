@@ -369,7 +369,7 @@ export declare namespace relay {
      * `Retry-After`, with the reason `rate_limited`, and another 4xx keeps its status, with the
      * reason `unexpected`. If the `signal` of the request aborts before the Tempo API answers, such
      * as when the page closes, the route ends its own request. A request that can broadcast a
-     * transaction, such as `eth_sendRawTransactionSync`, continues.
+     * transaction, such as `eth_sendRawTransactionSync`, continues, and so does one above 64 KiB.
      *
      * The DPoP proof of a DPoP token verifies against `url`, or `request.url` without it.
      * @throws {Error} When a `POST` reaches the Viem relay and the `viem` plugin lacks a definition for `chainId`.
