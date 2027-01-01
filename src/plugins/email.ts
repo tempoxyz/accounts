@@ -237,8 +237,11 @@ export function email(options: email.Options = {}) {
          *
          * With `account: false`, of the instance or of the call, the sign-in requests no access key
          * and reads no Tempo Account, and the session holds none. Tempo ID then creates no Tempo
-         * Account on the page's sign-in. A backend's sign-in creates one, unless the app's first
-         * account is `none`.
+         * Account on the page's sign-in.
+         *
+         * A backend's sign-in creates no Tempo Account, since only a page creates the passkey that
+         * owns it. The backend also requests no default access key, since no page signs it. The user
+         * approves an access key later, such as through `backend.start`.
          *
          * A refusal of Tempo ID after the sign-in has `signedIn: true`, and empties the session. On a
          * page, a response that the call refuses after the sign-in, such as one without the
@@ -430,6 +433,7 @@ export function email(options: email.Options = {}) {
           const { challenge, code, link, userIp } = parameters
           const accessKey = SignIn.accessKey(context, parameters.accessKey, {
             account: parameters.account,
+            backend,
             challenge: challenge !== undefined,
           })
           // Without a Tempo Account, the sign-in reads none, so Tempo ID creates none on the read.
@@ -633,7 +637,8 @@ export declare namespace email {
     type Shared = SignIn.AccountOption<SignIn.AccessKeyOption_external> & {
       /**
        * The access key to request: what it may do, a function that returns it, or `false` for a
-       * sign-in without an access key. Defaults to the instance's `accessKey`.
+       * sign-in without an access key. Defaults to the instance's `accessKey`. On a backend, an
+       * instance without one requests none.
        *
        * With `publicKey`, the sign-in authorizes another app's access key, whose private key that
        * app holds, such as the access key of an app whose dialog a wallet shows. The session then

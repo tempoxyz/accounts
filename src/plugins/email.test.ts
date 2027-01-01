@@ -408,6 +408,89 @@ describe('email', () => {
     }
   })
 
+  test('signIn on a backend signs a new user in without the default access key, which Tempo ID refuses after it spent the code, and still sends an access key of the call', async () => {
+    const requests: string[] = []
+    const server = Http.createServer((request, response) => {
+      let body = ''
+      request.on('data', (chunk) => {
+        body += chunk
+      })
+      request.on('end', () => {
+        const accessKey = new URLSearchParams(body).has('key_authorization')
+        requests.push(
+          `${request.method} ${request.url} ${accessKey ? 'with' : 'without'} an access key`,
+        )
+        response.setHeader('content-type', 'application/json')
+        // Tempo ID grants a backend no access key for a user without a Tempo Account.
+        if (accessKey) {
+          response.statusCode = 400
+          return response.end(
+            JSON.stringify({
+              error: 'invalid_request',
+              error_description: 'No Tempo Account.',
+              reason: 'rejected',
+            }),
+          )
+        }
+        const payload = {
+          aud: 'client_acme',
+          email: 'user@example.com',
+          exp: Math.floor(Date.now() / 1000) + 600,
+          iss: url,
+          sub: 'user_1',
+        }
+        response.end(
+          JSON.stringify({
+            access_token: 'access-token',
+            expires_in: 3600,
+            id_token: `e30.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.c2ln`,
+            token_type: 'Bearer',
+          }),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'client_acme',
+      clientSecret: 'client-secret',
+      plugins: [email()],
+      url,
+    })
+    const parameters = { code: '123456', email: 'user@example.com' }
+
+    try {
+      const signedIn = await accounts.email.signIn(parameters).then(
+        (session) => session.user.id,
+        (error: Accounts.RequestError) => error.reason,
+      )
+      const named = await accounts.email
+        .signIn({
+          ...parameters,
+          accessKey: { limits: [{ limit: '1', token: 'ousd' }] },
+        })
+        .then(
+          (session) => session.user.id,
+          (error: Accounts.RequestError) => error.reason,
+        )
+
+      expect({ named, requests, signedIn }).toMatchInlineSnapshot(`
+        {
+          "named": "rejected",
+          "requests": [
+            "POST /oauth2/token without an access key",
+            "POST /oauth2/token with an access key",
+          ],
+          "signedIn": "user_1",
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
   test('Actions.email.signIn with a link sends no request once a change superseded it', async () => {
     const requests: string[] = []
     const error = await EmailActions.signIn(
