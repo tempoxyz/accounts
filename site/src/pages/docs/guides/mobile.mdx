@@ -161,6 +161,8 @@ If Tempo ID does not know the client ID or the redirect URI, the sheet shows an 
 
 If the read fails, such as while the device is locked, the hook throws the store's error to the nearest error boundary, and the status stays pending. The next mount reads the store again.
 
+If the device locks during a refresh, the store refuses the new tokens, and the refresh rejects. The session keeps them, and the next read of the session after the unlock saves them.
+
 :::code-group
 
 ```tsx [App.tsx]

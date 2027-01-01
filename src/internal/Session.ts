@@ -719,6 +719,9 @@ export function create(options: create.Options): create.ReturnType {
   let emptying: { run: Promise<unknown>; session: Session.Any } | undefined
   // Deferred `onSignIn` hooks collected per active `exclusive` hold, run once the lock releases.
   const deferred = new WeakMap<Hold, Array<() => Promise<void>>>()
+  // The run of `resave` that waits for the lock, which the loads during its wait share. A load during
+  // a run that holds the lock starts the next run, which reads the store after it.
+  let resaving: Promise<void> | undefined
   // The write of the signed-out mark in progress, which the next one waits for.
   let markWrite: Promise<void> | undefined
   // The read of `signedOut` in progress for a marked instance, which overlapping calls share.
@@ -2675,6 +2678,44 @@ export function create(options: create.Options): create.ReturnType {
     })
   }
 
+  /**
+   * Saves the refreshed session that the store refused earlier, such as the secure store of a locked
+   * device. The store otherwise keeps the rotated refresh token, whose resend at the next launch
+   * counts as a reuse. The save replaces only the session that it reads under the lock.
+   */
+  async function resave() {
+    // The run settles no sign-in, so a refresh that waits for it is no deadlock.
+    await exclusive(
+      async () => {
+        resaving = undefined
+        let stored: Session.Any | undefined
+        // A sign-out in another context can revoke the unsaved refresh token and fail to erase the
+        // record, so the digests of revoked tokens keep the save from restoring it. A failed read of
+        // them saves nothing, and the next load tries again. The reload commits no session, so an
+        // adopted sign-in of another user runs the plugins' hooks.
+        const [, digests] = await Promise.all([
+          reload({
+            hooks: true,
+            onStored(session) {
+              stored = session
+            },
+          }),
+          revoked.checked().catch(() => undefined),
+        ])
+        const { session } = context()
+        if (!machines.resaves({ session, stored, unsaved: writes?.unsaved() }))
+          return
+        if (!digests || revoked.has(digests, session)) return
+        set(session, { expected: { session: stored }, update: true })
+        await writes?.flush()
+        // Another context that takes no lock can save or empty the store after the read, and the
+        // conditional write keeps its record. The instance then reads that record, as a commit does.
+        if (writes?.displaced()) await reload({ hooks: true })
+      },
+      { counted: false },
+    )
+  }
+
   async function load(
     options: Parameters<create.ReturnType['load']>[0] = {},
   ): Promise<Session.Any | undefined> {
@@ -2692,6 +2733,17 @@ export function create(options: create.Options): create.ReturnType {
     }
     if (!session || !Session.expired(session)) {
       actor.send(loadedEvent())
+      // The save runs beside the load, since a caller can hold the lock that the save takes. A store
+      // that refuses it again keeps the session unsaved, and the next load tries again.
+      if (options.locked || !session || writes?.unsaved() !== session)
+        return session
+      if (resaving) return session
+      const run: Promise<void> = resave()
+        .catch(() => undefined)
+        .finally(() => {
+          if (resaving === run) resaving = undefined
+        })
+      resaving = run
       return session
     }
     // A status subscription shows the kept session as signed out, as at an expiry in an open page,
@@ -8180,6 +8232,38 @@ export namespace machines {
       failed: boolean
       /** The session that the store holds. */
       stored: Session.Any | undefined
+    }
+
+    type ReturnType = boolean
+  }
+
+  /**
+   * Returns whether the instance saves its session again after a failed write: it still holds the
+   * session of that write, Tempo ID issued it, and the store holds an earlier copy of the same
+   * user's, by {@link later}. An empty store can be another context's sign-out, and another user's
+   * session, or the same user's that ranks no earlier, its sign-in, so each stays. A session without
+   * an access token is never saved again, since the conditional write cannot tell it from an empty
+   * record.
+   */
+  export function resaves(
+    options: machines.resaves.Options,
+  ): machines.resaves.ReturnType {
+    const { session, stored, unsaved } = options
+    if (!session || session !== unsaved || !Session.tempoId(session))
+      return false
+    if (!stored || Session.subject(stored) !== Session.subject(session))
+      return false
+    return later(session, { other: stored })
+  }
+
+  export declare namespace resaves {
+    type Options = {
+      /** The instance's session. */
+      session: Session.Any | undefined
+      /** The session that the store holds. */
+      stored: Session.Any | undefined
+      /** The session that the last write failed to save. */
+      unsaved: Session.Any | undefined
     }
 
     type ReturnType = boolean

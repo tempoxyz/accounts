@@ -16331,6 +16331,484 @@ describe('session.refresh', () => {
     `)
   })
 
+  test('saves the refreshed session at the next read of the session, after the store refuses its first save, such as the secure store of a locked device', async () => {
+    // Each refresh token rotates once. A rotated one is refused, as after its reuse interval.
+    const requests: string[] = []
+    let live = 0
+    // The device locks while Tempo ID answers, so its secure store refuses each write.
+    let locked = false
+    const server = Http.createServer((request, response) => {
+      const chunks: Buffer[] = []
+      request.on('data', (chunk: Buffer) => chunks.push(chunk))
+      request.on('end', () => {
+        const body = new URLSearchParams(Buffer.concat(chunks).toString())
+        const token = body.get('refresh_token') ?? body.get('token')
+        requests.push(`${request.url} ${token}`)
+        const granted = token === `refresh-token-${live}`
+        if (granted) live += 1
+        locked = live === 1
+        response.writeHead(granted ? 200 : 400, {
+          'content-type': 'application/json',
+        })
+        response.end(
+          JSON.stringify(
+            granted
+              ? {
+                  access_token: `access-token-${live}`,
+                  expires_in: 3600,
+                  refresh_token: `refresh-token-${live}`,
+                  token_type: 'Bearer',
+                }
+              : { error: 'invalid_grant' },
+          ),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const name = `tempo-id:session:["${url}","https://app.example.com",1337]`
+    // The secure store of the device, which outlives each launch of the app.
+    const values = new Map<string, string>()
+    const store = DeviceStore.create({
+      deleteItemAsync(key) {
+        values.delete(key)
+        return Promise.resolve()
+      },
+      getItemAsync: (key) => Promise.resolve(values.get(key) ?? null),
+      setItemAsync(key, value) {
+        if (locked)
+          return Promise.reject(new Error('User interaction is not allowed.'))
+        values.set(key, value)
+        return Promise.resolve()
+      },
+    })
+    const launch = () =>
+      Accounts.create({
+        chain: 1337,
+        clientId: 'https://app.example.com',
+        store,
+        url,
+      })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token-0',
+          expiresAt: Date.now() - 1_000,
+          refreshToken: 'refresh-token-0',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const accounts = launch()
+    await accounts.session.get()
+
+    const refused = await accounts.session
+      .refresh()
+      .catch((error: Error) => error.message)
+    // The user unlocks the device, and the app reads the session, such as for a request.
+    locked = false
+    await accounts.session.accessToken()
+    const saved = async () =>
+      (
+        (await store.getItem(name)) as {
+          state: { session?: { refreshToken?: string } }
+        }
+      ).state.session?.refreshToken
+    await expect
+      .poll(saved, { timeout: 1_000 })
+      .toBe('refresh-token-1')
+      .catch(() => undefined)
+    const stored = await saved()
+    const relaunched = launch()
+    const refreshed = await relaunched.session
+      .refresh()
+      .finally(() => server.close())
+      .then(
+        (session) => session?.refreshToken,
+        (error: Accounts.RequestError) => error.code,
+      )
+
+    expect({
+      refreshed,
+      refused,
+      requests,
+      status: relaunched.session.status.get().status,
+      stored,
+    }).toMatchInlineSnapshot(`
+      {
+        "refreshed": "refresh-token-2",
+        "refused": "User interaction is not allowed.",
+        "requests": [
+          "/oauth2/token refresh-token-0",
+          "/oauth2/token refresh-token-1",
+        ],
+        "status": "signedIn",
+        "stored": "refresh-token-1",
+      }
+    `)
+  })
+
+  test('saves the refreshed session once writable, after a read of the session during a save that the store refuses again', async () => {
+    const url = 'http://127.0.0.1:9'
+    const name = `tempo-id:session:["${url}","https://app.example.com",1337]`
+    const values = new Map<string, string>()
+    // While set, each write waits for the gate, and fails once it opens.
+    let gate: { promise: Promise<void>; reject: () => void } | undefined
+    let locked = false
+    let writes = 0
+    const store = DeviceStore.create({
+      deleteItemAsync(key) {
+        values.delete(key)
+        return Promise.resolve()
+      },
+      getItemAsync: (key) => Promise.resolve(values.get(key) ?? null),
+      setItemAsync(key, value) {
+        writes += 1
+        if (gate) return gate.promise
+        if (locked)
+          return Promise.reject(new Error('User interaction is not allowed.'))
+        values.set(key, value)
+        return Promise.resolve()
+      },
+    })
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      fetch() {
+        locked = true
+        return Promise.resolve(
+          Response.json({
+            access_token: 'access-token-1',
+            expires_in: 3600,
+            refresh_token: 'refresh-token-1',
+            token_type: 'Bearer',
+          }),
+        )
+      },
+      store,
+      url,
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token-0',
+          expiresAt: Date.now() - 1_000,
+          refreshToken: 'refresh-token-0',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+    await accounts.session.refresh().catch(() => undefined)
+    const saved = async () =>
+      (
+        (await store.getItem(name)) as {
+          state: { session?: { refreshToken?: string } }
+        }
+      ).state.session?.refreshToken
+
+    let reject = () => {}
+    const promise = new Promise<void>((_, fail) => {
+      reject = () => fail(new Error('User interaction is not allowed.'))
+    })
+    gate = { promise, reject }
+    const before = writes
+    await accounts.session.accessToken()
+    await expect.poll(() => writes).toBeGreaterThan(before)
+    // The second read runs while the first save waits for the store, which refuses it.
+    await accounts.session.accessToken()
+    gate = undefined
+    locked = false
+    reject()
+    const stored = await expect
+      .poll(saved, { timeout: 1_000 })
+      .toBe('refresh-token-1')
+      .then(saved, saved)
+
+    expect(stored).toMatchInlineSnapshot(`"refresh-token-1"`)
+  })
+
+  test('saves no refreshed session whose refresh token another context revoked, after the store refuses its first save', async () => {
+    const url = 'http://127.0.0.1:9'
+    const name = `tempo-id:session:["${url}","https://app.example.com",1337]`
+    const values = new Map<string, string>()
+    let locked = false
+    let reads = 0
+    const store = DeviceStore.create({
+      deleteItemAsync(key) {
+        values.delete(key)
+        return Promise.resolve()
+      },
+      getItemAsync(key) {
+        if (key.includes('revoked')) reads += 1
+        return Promise.resolve(values.get(key) ?? null)
+      },
+      setItemAsync(key, value) {
+        if (locked)
+          return Promise.reject(new Error('User interaction is not allowed.'))
+        values.set(key, value)
+        return Promise.resolve()
+      },
+    })
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      fetch() {
+        locked = true
+        return Promise.resolve(
+          Response.json({
+            access_token: 'access-token-1',
+            expires_in: 3600,
+            refresh_token: 'refresh-token-1',
+            token_type: 'Bearer',
+          }),
+        )
+      },
+      store,
+      url,
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token-0',
+          expiresAt: Date.now() - 1_000,
+          refreshToken: 'refresh-token-0',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+    await accounts.session.refresh().catch(() => undefined)
+    locked = false
+    // Another context's sign-out revoked the new refresh token, and failed to empty the record.
+    await store.setItem(`${name}:revoked`, [
+      Hash.sha256(Bytes.fromString('refresh-token-1'), { as: 'Hex' }),
+    ])
+    const before = reads
+
+    await accounts.session.accessToken()
+    await expect.poll(() => reads).toBeGreaterThan(before)
+    // A read during the first save starts the next one, which reads the digests after it ends.
+    await accounts.session.accessToken()
+    await expect.poll(() => reads).toBeGreaterThan(before + 1)
+
+    expect(
+      (
+        (await store.getItem(name)) as {
+          state: { session?: { refreshToken?: string } }
+        }
+      ).state.session?.refreshToken,
+    ).toMatchInlineSnapshot(`"refresh-token-0"`)
+  })
+
+  test("adopts another user's session that lands during the save of a refreshed session that the store refused at first, and runs the sign-in hooks", async () => {
+    const url = 'http://127.0.0.1:9'
+    const name = `tempo-id:session:["${url}","https://app.example.com",1337]`
+    const values = new Map<string, string>()
+    // The record of another user's sign-in, which another process saves without the lock.
+    const other = new Map<string, string>()
+    await DeviceStore.create({
+      deleteItemAsync: () => Promise.resolve(),
+      getItemAsync: () => Promise.resolve(null),
+      setItemAsync(key, value) {
+        other.set(key, value)
+        return Promise.resolve()
+      },
+    }).setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token-9',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-token-9',
+          user: { email: 'other@example.com', id: 'user_2' },
+        }),
+      },
+      version: 0,
+    })
+    const [otherKey, otherValue] = [...other][0]!
+    let locked = false
+    // While set, the next read of the earlier session lands the other user's record after it.
+    let lands = false
+    const store = DeviceStore.create({
+      deleteItemAsync(key) {
+        values.delete(key)
+        return Promise.resolve()
+      },
+      getItemAsync(key) {
+        const value = values.get(key) ?? null
+        if (lands && value?.includes('refresh-token-0')) {
+          lands = false
+          values.set(otherKey!, otherValue!)
+        }
+        return Promise.resolve(value)
+      },
+      setItemAsync(key, value) {
+        if (locked)
+          return Promise.reject(new Error('User interaction is not allowed.'))
+        values.set(key, value)
+        return Promise.resolve()
+      },
+    })
+    const signIns: string[] = []
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      fetch() {
+        locked = true
+        return Promise.resolve(
+          Response.json({
+            access_token: 'access-token-1',
+            expires_in: 3600,
+            refresh_token: 'refresh-token-1',
+            token_type: 'Bearer',
+          }),
+        )
+      },
+      plugins: [
+        Plugin.from({
+          hooks: {
+            afterSignIn(_, session) {
+              signIns.push(Session.subject(session))
+            },
+          },
+          id: 'probe',
+        }),
+      ],
+      store,
+      url,
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token-0',
+          expiresAt: Date.now() - 1_000,
+          refreshToken: 'refresh-token-0',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+    await accounts.session.refresh().catch(() => undefined)
+    locked = false
+    lands = true
+    signIns.length = 0
+
+    await accounts.session.accessToken()
+    const subject = await expect
+      .poll(() => accounts.session.status.get().session?.user?.id)
+      .toBe('user_2')
+      .then(
+        () => 'user_2',
+        () => accounts.session.status.get().session?.user?.id,
+      )
+    await expect
+      .poll(() => signIns.length)
+      .toBe(1)
+      .catch(() => undefined)
+
+    expect({ signIns, subject }).toMatchInlineSnapshot(`
+      {
+        "signIns": [
+          "user_2",
+        ],
+        "subject": "user_2",
+      }
+    `)
+  })
+
+  test('saves no refreshed session while the read of the revoked refresh tokens fails, and saves it at a later read', async () => {
+    const url = 'http://127.0.0.1:9'
+    const name = `tempo-id:session:["${url}","https://app.example.com",1337]`
+    const values = new Map<string, string>()
+    let locked = false
+    let failing = false
+    let reads = 0
+    const store = DeviceStore.create({
+      deleteItemAsync(key) {
+        values.delete(key)
+        return Promise.resolve()
+      },
+      getItemAsync(key) {
+        if (key.includes('revoked')) {
+          reads += 1
+          if (failing)
+            return Promise.reject(new Error('User interaction is not allowed.'))
+        }
+        return Promise.resolve(values.get(key) ?? null)
+      },
+      setItemAsync(key, value) {
+        if (locked)
+          return Promise.reject(new Error('User interaction is not allowed.'))
+        values.set(key, value)
+        return Promise.resolve()
+      },
+    })
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      fetch() {
+        locked = true
+        return Promise.resolve(
+          Response.json({
+            access_token: 'access-token-1',
+            expires_in: 3600,
+            refresh_token: 'refresh-token-1',
+            token_type: 'Bearer',
+          }),
+        )
+      },
+      store,
+      url,
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token-0',
+          expiresAt: Date.now() - 1_000,
+          refreshToken: 'refresh-token-0',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+    await accounts.session.refresh().catch(() => undefined)
+    locked = false
+    failing = true
+    const saved = async () =>
+      (
+        (await store.getItem(name)) as {
+          state: { session?: { refreshToken?: string } }
+        }
+      ).state.session?.refreshToken
+    const before = reads
+
+    await accounts.session.accessToken()
+    await expect.poll(() => reads).toBeGreaterThan(before)
+    // A read during the first save starts the next one, which reads the digests after it ends.
+    await accounts.session.accessToken()
+    await expect.poll(() => reads).toBeGreaterThan(before + 1)
+    const kept = await saved()
+    failing = false
+    await accounts.session.accessToken()
+    const later = await expect
+      .poll(saved, { timeout: 1_000 })
+      .toBe('refresh-token-1')
+      .then(saved, saved)
+
+    expect({ kept, later }).toMatchInlineSnapshot(`
+      {
+        "kept": "refresh-token-0",
+        "later": "refresh-token-1",
+      }
+    `)
+  })
+
   test("sends the refresh token again at a page's load, and saves the tokens, when an earlier page left before the answer of its refresh", async () => {
     // Tempo ID rotated the token of the earlier page, and returns the same tokens for 30 seconds.
     const output = await Esbuild.build({
