@@ -3294,6 +3294,113 @@ describe('viem', () => {
     `)
   })
 
+  test("names the session's Tempo Account in the access key that a retry outside a page requests, so a user with several accounts approves no other one", async () => {
+    const token = '0x20c0000000000000000000000000000000000001' as const
+    const requested: (string | undefined)[] = []
+    // The server refuses each code request after it reads the account of its access key.
+    const tempoId = Http.createServer((request, response) => {
+      void Consumers.text(request).then((text) => {
+        const { account } = JSON.parse(
+          Base64.toString(new URLSearchParams(text).get('key_authorization')!),
+        ) as { account?: string }
+        requested.push(account)
+        response.writeHead(400, { 'content-type': 'application/json' })
+        response.end(JSON.stringify({ error: 'invalid_request' }))
+      })
+    })
+    await new Promise<void>((resolve) =>
+      tempoId.listen(0, '127.0.0.1', resolve),
+    )
+    onTestFinished(
+      () => new Promise<void>((resolve) => tempoId.close(() => resolve())),
+    )
+    const url = `http://127.0.0.1:${(tempoId.address() as AddressInfo).port}`
+    const refusals = {
+      balance: Object.assign(new Error('execution reverted'), {
+        code: 3,
+        data: encodeErrorResult({
+          abi: Abis.tip20,
+          args: [1_000_000n, 3_000_000n, token],
+          errorName: 'InsufficientBalance',
+        }),
+      }),
+      limit: Object.assign(
+        new Error(
+          'execution reverted: Account keychain error: SpendingLimitExceeded(SpendingLimitExceeded)',
+        ),
+        { code: 3, data: '0x8a9e71ea' },
+      ),
+    }
+
+    /** Sends a transfer that the node refuses with `refusal`, so its retry requests an access key. */
+    async function send(refusal: keyof typeof refusals) {
+      const store = Store.memory()
+      await store.setItem(
+        `tempo-id:session:${JSON.stringify([url, 'cli:acme-example', 42431])}`,
+        {
+          state: {
+            session: Session.from({
+              accessKey: createAccessKey({
+                chainId: 42431,
+                limits: [{ limit: 2_000_000n, token }],
+                // The snapshot names the address of this private key.
+                owner: Hex.fromNumber(1, { size: 32 }),
+              }),
+              accessToken: 'access-token',
+              expiresAt: Date.now() + 60 * 60 * 1000,
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          },
+          version: 0,
+        },
+      )
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'cli:acme-example',
+        plugins: [
+          device({ onCode: () => {} }),
+          viem({
+            transport: custom(
+              {
+                request(args: { method: string }) {
+                  if (args.method === 'eth_chainId')
+                    return Promise.resolve('0xa5bf')
+                  if (args.method === 'eth_call')
+                    return Promise.reject(new Error('rpc unavailable'))
+                  return Promise.reject(refusals[refusal])
+                },
+              },
+              { retryCount: 0 },
+            ),
+          }),
+        ],
+        store,
+        url,
+      })
+      await accounts.session.get()
+      await accounts.viem
+        .sendTransactionSync({
+          ...Actions.token.transfer.call({
+            amount: 3_000_000n,
+            to: '0x00000000000000000000000000000000000000b0',
+            token,
+          }),
+          feeToken: token,
+        })
+        .catch(() => undefined)
+    }
+
+    await send('limit')
+    await send('balance')
+
+    expect(requested).toMatchInlineSnapshot(`
+      [
+        "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf",
+        "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf",
+      ]
+    `)
+  })
+
   test('requests a new access key at a retry for the old lifetime or expiry, and for at least the time that the approval and the deposit can take', async () => {
     const token = '0x20c0000000000000000000000000000000000001' as const
     const requested: (number | undefined)[] = []

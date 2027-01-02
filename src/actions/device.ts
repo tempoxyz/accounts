@@ -108,6 +108,7 @@ export async function authorize<
     resolved && accessKey
       ? keyAuthorization(auth, {
           accessKey: { ...accessKey, account: resolved.signer },
+          account: options.account,
         })
       : undefined
   // The lifetime counts from the request, so the user's time on the device page leaves it whole,
@@ -475,6 +476,12 @@ export declare namespace authorize {
            * `challenge` alone.
            */
           accessKey: accessKey
+          /**
+           * The address of the Tempo Account that the access key acts for, in place of the one that
+           * the access key's own `access` names. Absent for both, a user with several accounts
+           * selects one on Tempo ID's page.
+           */
+          account?: `0x${string}` | undefined
           claim?: undefined
         }
       | {
@@ -483,6 +490,7 @@ export declare namespace authorize {
            * to the instance's default access key: 5 OUSD for a day. An `expiry` defaults to `'1d'`.
            */
           accessKey?: Permissions | undefined
+          account?: undefined
           /**
            * An account that the program configured for the user, from `Account.fromConfig` with one
            * local secp256k1 owner. The approval hands it to the user's passkey, and its owner key

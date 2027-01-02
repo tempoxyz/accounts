@@ -3187,6 +3187,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   // tokens.
                   ...grant,
                   accessKey,
+                  // Only the account that the transaction sends from keeps the approval. Without
+                  // it, a user with several accounts can approve another one, which Tempo ID
+                  // preselects.
+                  account: expected,
                   funding: funding && {
                     amount: formatUnits(funding.amount, 6),
                     token: funding.token,
