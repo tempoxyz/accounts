@@ -65,7 +65,8 @@ function unlistedMerge(value: unknown, deadlines: ReadonlyMap<number, number>) {
  *
  * On an instance with `clientSecret` or `clientAssertion`, the plugin calls the backend's routes
  * instead, as [Backend sign-in](https://github.com/tempoxyz/id/blob/main/docs/backend-sign-in.md)
- * describes. A backend's instance holds no session, so it saves the result with `backend.save`.
+ * describes. Without a `store`, that instance holds no session, so the backend saves the result with
+ * `backend.save`.
  *
  * @example
  * ```ts
@@ -371,10 +372,10 @@ export function email(options: email.Options = {}) {
          *   sign-out with `everywhere` empties the session sends no request, so the code stays valid.
          *   A superseded call shows no further passkey prompt, and creates no passkey. If it sent no
          *   request with the code, the code stays valid, and the call sends no logout.
-         * @throws {Error} Without client authentication, with the store's error, when the store's
-         *   read fails. The call throws before any request, since the session's save would fail
-         *   too, so the code stays valid. A stored chain selection that throws
-         *   `Store.InvalidValueError` keeps the configured chain.
+         * @throws {Error} With the store's error, when the instance holds a store and its read
+         *   fails, also with client authentication. The call throws before any request, since the
+         *   session's save would fail too, so the code stays valid. A stored chain selection that
+         *   throws `Store.InvalidValueError` keeps the configured chain.
          * @throws {TypeError} On a page, when a module of the sign-in does not load, such as after a
          *   deploy that replaced the app's chunks. The call throws before the request that carries the
          *   code, so the code stays valid. Load the page again.
@@ -395,12 +396,13 @@ export function email(options: email.Options = {}) {
           parameters: email.signIn.Parameters,
         ): Promise<email.signIn.ReturnType> {
           if (!backend) EmailCode.firstParty(config)
-          // The request names the instance's chain, so the stored selection loads first. On a page,
-          // the store also holds the session, so after a failed read its save fails too. The sign-in
-          // then rejects before the request spends the code. An entry that holds no valid value
-          // fails its own read only, and keeps the chain. The change starts at the call, so a
-          // sign-out after it overtakes it. It follows a sign-out that runs already, such as a
-          // switch of accounts in one click handler.
+          // The request names the instance's chain, so the stored selection loads first. The store also
+          // holds the session, so after a failed read its save fails too. The sign-in then rejects
+          // before the request spends the code. An instance without a store, such as a backend's that
+          // serves many users, reads nothing. An entry that holds no valid value fails its own read
+          // only, and keeps the chain. The change starts at the call, so a sign-out after it overtakes
+          // it. It follows a sign-out that runs already, such as a switch of accounts in one click
+          // handler.
           const reading = context.chain.load().then(
             () => undefined,
             (error: unknown) => ({ error }),
@@ -420,11 +422,7 @@ export function email(options: email.Options = {}) {
             context.session.emptied(),
           ])
           // The sign-in sent nothing, so the error ends no session, whatever it is.
-          if (
-            !backend &&
-            read &&
-            !(read.error instanceof StoreValue.InvalidValueError)
-          ) {
+          if (read && !(read.error instanceof StoreValue.InvalidValueError)) {
             change.release()
             if (change.overtaken()) throw new Accounts.SupersededError()
             throw read.error
