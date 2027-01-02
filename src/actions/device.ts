@@ -57,6 +57,7 @@ import type {
  *
  * @throws {RequestError} With `server_error` and the HTTP response status, when the code response holds no device
  *   code, user code, verification URI, or positive lifetime. Check the instance's `url`.
+ * @throws {TypeError} Before any request, for an `account` without an `accessKey`.
  * @throws {RequestError} With `invalid_claim` and status 0, before any request, for a `claim`
  *   without exactly one local secp256k1 owner that meets its threshold. `wait` throws it for a
  *   claim transaction that does more than the claim asks, or outlives it, and signs nothing.
@@ -103,11 +104,17 @@ export async function authorize<
   const accessKey = (claimed?.accessKey ?? options.accessKey) as
     | WithAccount
     | undefined
+  // The request names the account only in its access key, so a grant without one would drop it.
+  if (options.account && !accessKey)
+    throw new TypeError(
+      'Conflicting options: `account` names the Tempo Account of an access key, which the grant does not request. Pass `accessKey`, or remove `account`.',
+    )
   const resolved = accessKey ? await AccessKey.resolve(accessKey) : undefined
   const authorization =
     resolved && accessKey
       ? keyAuthorization(auth, {
           accessKey: { ...accessKey, account: resolved.signer },
+          account: options.account,
         })
       : undefined
   // The lifetime counts from the request, so the user's time on the device page leaves it whole,
@@ -475,6 +482,12 @@ export declare namespace authorize {
            * `challenge` alone.
            */
           accessKey: accessKey
+          /**
+           * The address of the Tempo Account that the access key acts for, in place of the one that
+           * the access key's own `access` names. Absent for both, a user with several accounts
+           * selects one on Tempo ID's page.
+           */
+          account?: `0x${string}` | undefined
           claim?: undefined
         }
       | {
@@ -483,6 +496,7 @@ export declare namespace authorize {
            * to the instance's default access key: 5 OUSD for a day. An `expiry` defaults to `'1d'`.
            */
           accessKey?: Permissions | undefined
+          account?: undefined
           /**
            * An account that the program configured for the user, from `Account.fromConfig` with one
            * local secp256k1 owner. The approval hands it to the user's passkey, and its owner key

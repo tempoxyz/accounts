@@ -102,7 +102,7 @@ export function device(options: device.Options = {}) {
         await context.chain.load().catch(() => undefined)
         // A grant without an access key or a challenge only signs the user in.
         const accessKey = SignIn.accessKey(context, parameters.accessKey, {
-          account: parameters.account,
+          account: parameters.account !== false,
           challenge: parameters.challenge !== undefined,
         })
 
@@ -138,6 +138,10 @@ export function device(options: device.Options = {}) {
           const grant = await until(
             DeviceActions.authorize(context.config, {
               accessKey,
+              account:
+                typeof parameters.account === 'string'
+                  ? parameters.account
+                  : undefined,
               challenge: parameters.challenge,
               device: parameters.device ?? name,
               funding: parameters.funding,
@@ -387,11 +391,14 @@ export function device(options: device.Options = {}) {
          * approves the code, and returns the authorization, as `device.poll` returns it. Sets no
          * session, so the caller checks and keeps the authorization, such as the `viem` plugin's
          * retry, which keeps it only for the same user and Tempo Account. It takes the parameters of
-         * `device.signIn`, and `signal`, which aborts the code request and stops the polls. An aborted call
+         * `device.signIn`, where `account` can also be the address of the Tempo Account that the
+         * access key acts for. `signal` aborts the code request and stops the polls. An aborted call
          * shows no code.
          *
          * @throws {Accounts.RequestError} As `device.signIn` throws it.
          * @throws {Plugins.device.OnCodeRequiredError} Without the plugin's `onCode`.
+         * @throws {TypeError} Before any request, for the address of an `account` without an access
+         *   key, such as with a `challenge` alone.
          *
          * @example
          * ```ts
@@ -807,7 +814,18 @@ export declare namespace device {
   }
 
   namespace request {
-    type Parameters = signIn.Parameters
+    type Parameters =
+      | signIn.Parameters
+      | (Omit<signIn.Parameters, 'accessKey' | 'account'> & {
+          /** The access key to request, as `device.signIn` takes it, except `false`. */
+          accessKey?: Exclude<SignIn.AccessKeyOption, false>
+          /**
+           * The address of the Tempo Account that the access key acts for, such as the account of the
+           * session that the new access key replaces. A user with several accounts then selects none
+           * on Tempo ID's page.
+           */
+          account: `0x${string}`
+        })
 
     type ReturnType = DeviceActions.authorize.Authorized<number, boolean>
   }
