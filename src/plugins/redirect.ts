@@ -123,10 +123,11 @@ export function redirect(options: redirect.Options = {}) {
   // again. Each call that starts before the completion settles receives its refusal, and a later
   // call receives none. An instance's configuration keys it, so instances that share the plugin keep
   // their own. After a failed load of the redirect actions, which read nothing of the callback, it
-  // holds `unloaded`, so the next `session.get()` completes the redirect.
+  // holds a change that started with the completion. The next `session.get()` then completes the
+  // redirect, unless a sign-in or a sign-out overtook that change.
   const completing = new WeakMap<
     Plugin.Context['config'],
-    Promise<void> | 'unloaded'
+    Promise<void> | ReturnType<Plugin.Context['session']['change']>
   >()
   // The pending sign-in with `open` of each instance, which a sign-in of the same parameters, chain
   // and count of sign-outs joins. It keeps a snapshot of the parameters, so a later change of the
@@ -466,7 +467,8 @@ export function redirect(options: redirect.Options = {}) {
          *   - Without `open`, with `server_error` and status 0, in a browser without a connection,
          *     before the page leaves.
          *   - With `server_error` and status 0, when the plugin's scripts, which load on demand, do
-         *     not load, with the failed load as its `cause`. The next call loads them again.
+         *     not load, with the failed load as its `cause`. The next call loads them again. In a
+         *     browser that keeps the failure, only a reload does.
          *   - Without `open`, before the navigation, when `par` is `true` and `POST /oauth2/par`
          *     refuses a pushed request, with its `reason`:
          *     [`invalid_client`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#invalid_client),
@@ -533,8 +535,8 @@ export function redirect(options: redirect.Options = {}) {
          *   Without `open`, `session.get()` on the callback's page throws the refusals of the
          *   callback and of the redemption instead. If the plugin's scripts do not load there, it
          *   throws `server_error` with status 0 and redeems no code. The callback stays in the
-         *   URL, so a reload, or the next `session.get()` without a sign-out before it, completes
-         *   the sign-in. If the callback matches stored state but lacks
+         *   URL, so a reload completes the sign-in. So does the next `session.get()`, if no sign-in
+         *   or sign-out came first, and the browser does not keep the failed load. If the callback matches stored state but lacks
          *   a code, error, or guest selection, it throws `invalid_request` with the `field` `code`.
          *   It throws `invalid_request` when the store
          *   holds no state of the redirect whose code the tab redeemed, such as after another tab
@@ -1272,10 +1274,6 @@ export function redirect(options: redirect.Options = {}) {
         hintWrites.set(context.config, write)
       },
       async afterSignOut(context) {
-        // The sign-out follows the sign-in of a callback whose actions did not load, so no later
-        // `session.get()` of the page completes it.
-        if (completing.get(context.config) === 'unloaded')
-          completing.set(context.config, Promise.resolve())
         // Another tab's sign-out, also from an instance without this plugin, removes the email too.
         // A sign-in that commits before a delayed hook runs keeps its email.
         if (context.session.get()) return
@@ -1302,7 +1300,8 @@ export function redirect(options: redirect.Options = {}) {
               // Only a page in a window holds a redirect's callback.
               if (typeof location === 'undefined') return Promise.resolve()
               const pending = completing.get(context.config)
-              if (pending && pending !== 'unloaded') return pending
+              if (pending && !('overtaken' in pending)) return pending
+              if (pending?.overtaken()) return Promise.resolve()
               // Skip loading redirect actions when the page is no callback and this store has not
               // already started completing a callback on this page.
               const store = DefaultStore.get(context.config.store)
@@ -1404,6 +1403,8 @@ export function redirect(options: redirect.Options = {}) {
               }
               const completion = (async () => {
                 const change = context.session.change({ onSaved: settle })
+                // A restore yields to a later sign-in and to each sign-out, also one that rejects.
+                const since = context.session.change({ restore: true })
                 // An access token read without a session waits for the exchange as for any other
                 // authorization. The authorization starts in this turn, as the instance's preflight
                 // ends. No other tab signs in with this callback, so it takes no lock.
@@ -1414,8 +1415,7 @@ export function redirect(options: redirect.Options = {}) {
                 // The refusal follows the authorization, so a sign-out hook that reads the access
                 // token never waits for the refusal that awaits the hook.
                 if (!refusal) return
-                if ('unloaded' in refusal && !change.overtaken())
-                  completing.set(context.config, 'unloaded')
+                if ('unloaded' in refusal) completing.set(context.config, since)
                 await change.fail(refusal.error)
               })().finally(() => {
                 settle()

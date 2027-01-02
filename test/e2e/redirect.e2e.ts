@@ -593,6 +593,41 @@ test.describe('redirect', () => {
     errors.splice(0)
   })
 
+  test('completes no first sign-in of a return whose scripts failed to load after another tab, which holds no session, signs out', async ({
+    capture,
+    code,
+    context,
+    email,
+    errors,
+    page,
+  }) => {
+    const exchanges: string[] = []
+    page.on('request', (request) => {
+      if (request.url() === `${TempoId.url}/oauth2/token`)
+        exchanges.push(request.method())
+    })
+    await page.goto(url)
+    await Playwright.start(page, { name: 'Sign in' })
+    await page.waitForURL(`${TempoId.url}/**`)
+    await page.route(scripts, (route) => route.abort('connectionreset'))
+    await Playwright.signIn(page, { code, email })
+    await expect(page.locator('#failure')).toBeVisible()
+    await page.unroute(scripts)
+
+    const other = await context.newPage()
+    await other.goto(`${Apps.web.url}${Apps.web.paths.dialog}?reauthorize=0`)
+    await expect(other.locator('#status')).toHaveText('signedOut')
+    await Playwright.run(other, { name: 'Sign out' })
+
+    await page.getByRole('button', { name: 'Try again' }).click()
+
+    await expect(page.locator('#status')).toHaveText('signedOut')
+    expect(exchanges).toEqual([])
+    await capture('signed out')
+    // The browser logs each load that failed.
+    errors.splice(0)
+  })
+
   test('completes no sign-in of a return whose scripts failed to load after another tab signs out', async ({
     capture,
     code,

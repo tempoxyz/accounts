@@ -11,6 +11,7 @@ import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
+import { promisify } from 'node:util'
 import { Base64, PublicKey, Secp256k1 } from 'ox'
 import { Account } from 'viem/tempo'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
@@ -4640,6 +4641,189 @@ describe('redirect', () => {
       Fs.rmSync(directory, { force: true, recursive: true })
     }
   }, 20_000)
+
+  test('session.get completes a redirect whose actions failed to load at the next call, unless a sign-in or a sign-out came first', async () => {
+    const directory = Fs.mkdtempSync(
+      Path.join(Os.tmpdir(), 'accounts-redirect-'),
+    )
+    // Each page load runs in a process of its own, with the globals of a page that Node lacks. The
+    // page of the callback starts without the file of the redirect actions, and puts it back later.
+    await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      outdir: directory,
+      outExtension: { '.js': '.mjs' },
+      platform: 'node',
+      splitting: true,
+      stdin: {
+        contents: [
+          "import * as Fs from 'node:fs'",
+          "import * as Accounts from '../Accounts.ts'",
+          "import * as Plugin from '../Plugin.ts'",
+          "import * as Session from '../Session.ts'",
+          "import * as Store from '../Store.ts'",
+          "import { redirect } from './index.ts'",
+          'const [url, path, href, actions, scenario] = process.argv.slice(2)',
+          'let assigned',
+          "globalThis.document = { cookie: '' }",
+          'globalThis.window = globalThis',
+          'globalThis.history = { replaceState() {} }',
+          'globalThis.sessionStorage = { getItem: () => null, removeItem() {}, setItem() {} }',
+          'const { origin, pathname, search } = new URL(href)',
+          'globalThis.location = { assign: (target) => { assigned = String(target) }, href, origin, pathname, search }',
+          'const accounts = Accounts.create({',
+          '  chain: 42431,',
+          "  clientId: 'example-web',",
+          '  plugins: [',
+          '    redirect(),',
+          '    Plugin.from({',
+          '      actions: (context) => ({ adopt: (session) => context.session.change().commit(session) }),',
+          "      id: 'other',",
+          '    }),',
+          '  ],',
+          "  redirectUri: 'https://app.example/callback',",
+          '  store: Store.file(path),',
+          '  url,',
+          '})',
+          'const get = () => accounts.session.get().then((session) => session?.user.email ?? null, (error) => error.code)',
+          'if (!scenario) {',
+          '  await accounts.redirect.signIn({ accessKey: false })',
+          '  console.log(assigned)',
+          '  process.exit(0)',
+          '}',
+          'const first = await get()',
+          "Fs.renameSync(actions + '.absent', actions)",
+          "if (scenario === 'signIn')",
+          "  await accounts.other.adopt(Session.from({ accessToken: 'other', expiresAt: Date.now() + 3_600_000, user: { email: 'other@example.com', id: 'user_2' } }))",
+          "const signOut = scenario.startsWith('signOut') ? accounts.signOut({ everywhere: true }).then(() => 'resolved', () => 'rejected') : undefined",
+          "if (scenario === 'signOutRejected') await signOut",
+          'const next = await get()',
+          'console.log(JSON.stringify({ first, next, signOut: await signOut }))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+    })
+    const requests: string[] = []
+    const server = Http.createServer((request, response) => {
+      requests.push(request.url!)
+      response.writeHead(request.url === '/v1/auth/logout' ? 500 : 200, {
+        connection: 'close',
+        'content-type': 'application/json',
+      })
+      if (request.url !== '/oauth2/token') return response.end('{}')
+      const claims = Buffer.from(
+        JSON.stringify({
+          aud: 'example-web',
+          email: 'user@example.com',
+          exp: Math.floor(Date.now() / 1000) + 600,
+          iss: url,
+          sub: 'user_1',
+        }),
+      ).toString('base64url')
+      return response.end(
+        JSON.stringify({
+          access_token: 'access-token',
+          expires_in: 3600,
+          id_token: `header.${claims}.signature`,
+          refresh_token: 'refresh-token',
+          token_type: 'Bearer',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    const actions = Path.join(
+      directory,
+      Fs.readdirSync(directory).find((name) => name.startsWith('redirect-'))!,
+    )
+    const load = async (...args: string[]) => {
+      const { stdout } = await promisify(ChildProcess.execFile)(
+        process.execPath,
+        [Path.join(directory, 'stdin.mjs'), url, ...args],
+        { encoding: 'utf8' },
+      )
+      return stdout.trim()
+    }
+
+    try {
+      const results: Record<string, unknown> = {}
+      for (const scenario of [
+        'retry',
+        'retryOverSession',
+        'signIn',
+        'signOutRejected',
+        'signOutRunning',
+      ]) {
+        const path = Path.join(directory, `${scenario}.json`)
+        const assigned = await load(path, 'https://app.example/')
+        const state = new URL(assigned).searchParams.get('state')
+        if (scenario === 'retryOverSession')
+          await Store.file(path).setItem(
+            `tempo-id:session:${JSON.stringify([url, 'example-web', 42431])}`,
+            {
+              state: {
+                session: Session.from({
+                  accessToken: 'earlier',
+                  expiresAt: Date.now() + 3_600_000,
+                  user: { email: 'earlier@example.com', id: 'user_3' },
+                }),
+              },
+              version: 0,
+            },
+          )
+        requests.length = 0
+        Fs.renameSync(actions, `${actions}.absent`)
+        const result = await load(
+          path,
+          `https://app.example/callback?code=code&state=${state}`,
+          actions,
+          scenario,
+        )
+        results[scenario] = {
+          ...JSON.parse(result),
+          exchanges: requests.filter((path) => path === '/oauth2/token').length,
+        }
+      }
+
+      expect(results).toMatchInlineSnapshot(`
+        {
+          "retry": {
+            "exchanges": 1,
+            "first": "server_error",
+            "next": "user@example.com",
+          },
+          "retryOverSession": {
+            "exchanges": 1,
+            "first": "server_error",
+            "next": "user@example.com",
+          },
+          "signIn": {
+            "exchanges": 0,
+            "first": "server_error",
+            "next": "other@example.com",
+          },
+          "signOutRejected": {
+            "exchanges": 0,
+            "first": "server_error",
+            "next": null,
+            "signOut": "rejected",
+          },
+          "signOutRunning": {
+            "exchanges": 0,
+            "first": "server_error",
+            "next": null,
+            "signOut": "rejected",
+          },
+        }
+      `)
+    } finally {
+      server.close()
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  }, 30_000)
 
   test('session.accessToken and session.fetch wait for the code exchange or the authorization of a session.get, and throw SignedOutError in a restore hook of another plugin, and after a refused code', async () => {
     const directory = Fs.mkdtempSync(
