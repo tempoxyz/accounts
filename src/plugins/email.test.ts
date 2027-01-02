@@ -343,6 +343,97 @@ describe('email', () => {
     },
   )
 
+  test('signIn revokes its refresh token when a signOut overtook it and a later signIn followed, and keeps the later session', async () => {
+    const answers = new Map<string, PromiseWithResolvers<void>>([
+      ['first@example.com', Promise.withResolvers<void>()],
+      ['second@example.com', Promise.withResolvers<void>()],
+    ])
+    const requests: string[] = []
+    const server = Http.createServer((request, response) => {
+      let text = ''
+      request.on('data', (chunk) => (text += chunk))
+      request.on('end', () => {
+        response.setHeader('content-type', 'application/json')
+        if (request.url === '/oauth2/revoke')
+          requests.push(`revoke ${new URLSearchParams(text).get('token')}`)
+        if (request.url !== '/v1/auth/code/verify') return response.end('{}')
+        const { email: address } = JSON.parse(text) as { email: string }
+        requests.push(`verify ${address}`)
+        const name = address.split('@')[0]!
+        const payload = {
+          aud: 'tempo-example-web',
+          email: address,
+          exp: Math.floor(Date.now() / 1000) + 600,
+          iss: url,
+          sub: name,
+        }
+        void answers.get(address)!.promise.then(() =>
+          response.end(
+            JSON.stringify({
+              result: {
+                authorization: {
+                  tokens: {
+                    access_token: `${name}-access-token`,
+                    expires_in: 3600,
+                    id_token: `e30.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.c2ln`,
+                    refresh_token: `${name}-refresh-token`,
+                  },
+                  type: 'tokens',
+                },
+                type: 'authorization',
+              },
+              user: { id: name },
+            }),
+          ),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    const accounts = Accounts.create({
+      account: false,
+      chain: 42431,
+      clientId: 'tempo-example-web',
+      plugins: [email()],
+      store: Store.memory(),
+      url,
+    })
+
+    try {
+      // The user cancels a slow sign-in, then signs in again before the first one answers.
+      const first = accounts.email
+        .signIn({ code: '123456', email: 'first@example.com' })
+        .catch((error: Error) => error.name)
+      await expect.poll(() => requests).toContain('verify first@example.com')
+      await accounts.signOut()
+      answers.get('second@example.com')!.resolve()
+      await accounts.email.signIn({
+        code: '123456',
+        email: 'second@example.com',
+      })
+      answers.get('first@example.com')!.resolve()
+
+      expect({
+        first: await first,
+        requests,
+        session: (await accounts.session.get())?.refreshToken,
+      }).toMatchInlineSnapshot(`
+        {
+          "first": "Accounts.SupersededError",
+          "requests": [
+            "verify first@example.com",
+            "verify second@example.com",
+            "revoke first-refresh-token",
+          ],
+          "session": "second-refresh-token",
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
   test('signIn reads no account after a sign-out completes while the code verifies', async () => {
     const signedOut = Promise.withResolvers<void>()
     const requests: string[] = []

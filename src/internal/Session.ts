@@ -2139,9 +2139,10 @@ export function create(options: create.Options): create.ReturnType {
   }
 
   /**
-   * Revokes the refresh token of `session`, a sign-in's whose save the store refused or that a
-   * caller discards, under the lock, unless a logout since `started`, the commit that received it,
-   * can have revoked it, or a context revoked it. It ends no Tempo ID session. While the store holds
+   * Revokes the refresh token of `session`, a sign-in's whose save the store refused, that a caller
+   * discards, or that a sign-out and a later change overtook, under the lock, unless a logout since
+   * `started` can have revoked it, or a context revoked it. `started` is the commit that received the
+   * session, or the start of an overtaken sign-in. It ends no Tempo ID session. While the store holds
    * the mark of a logout, the token enters the unanswered entry, or the instance's retained tokens
    * when the store refuses the entry, so the next sign-out sends it, unless another tab's logout
    * started or ended since. So does a revocation without an answer.
@@ -2934,7 +2935,8 @@ export function create(options: create.Options): create.ReturnType {
           update: options.update,
         })
       // A sign-in that finishes after sign-out can set a new server session, so it ends that
-      // session again, unless a newer change already followed the sign-out.
+      // session again. If a newer change already followed the sign-out, such as a later sign-in, the
+      // server session can be the newer one's, so the sign-in revokes only its own refresh token.
       const superseded = async (
         session?: Session.Any,
         error?: unknown,
@@ -3120,7 +3122,7 @@ export function create(options: create.Options): create.ReturnType {
             onLoggedOut: () => ends(true),
             onLogoutUnknown: () => ends(false),
           })
-        }
+        } else if (session) await revokeUnsaved(session, started)
         return new SupersededError()
       }
       if (options.signIn) signIns.add(overtaken)
