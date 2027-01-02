@@ -3354,17 +3354,30 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               others.length ? { ...next, accessKeys: others } : next,
               { chainId: context.chain.get() },
             )
+            // The sign-in reads no account, so the session keeps the one that its access key acts for.
+            const account =
+              moved.accessKey && !moved.account && !Session.guest(held)
+                ? Retry.account({
+                    accessKey: moved.accessKey,
+                    chainId: context.chain.get(),
+                    session: held,
+                  })
+                : undefined
             // An access key on another chain than the instance's leaves the account that the
             // instance read on its own chain in place.
             committing = change.commit(
-              moved.accessKey ||
-                moved === next ||
-                Session.guest(moved) ||
-                !Session.same(latest, moved) ||
-                !latest.account ||
-                latest.accessKey
-                ? moved
-                : { ...moved, account: latest.account },
+              (() => {
+                if (account && !Session.guest(moved))
+                  return { ...moved, account }
+                return moved.accessKey ||
+                  moved === next ||
+                  Session.guest(moved) ||
+                  !Session.same(latest, moved) ||
+                  !latest.account ||
+                  latest.accessKey
+                  ? moved
+                  : { ...moved, account: latest.account }
+              })(),
             )
             await committing
           }

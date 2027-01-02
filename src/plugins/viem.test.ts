@@ -28,7 +28,7 @@ import {
   P256,
   Secp256k1,
 } from 'ox'
-import { KeyAuthorization, TxEnvelopeTempo } from 'ox/tempo'
+import { AccountConfig, KeyAuthorization, TxEnvelopeTempo } from 'ox/tempo'
 import {
   type BaseError,
   RpcRequestError,
@@ -3293,6 +3293,205 @@ describe('viem', () => {
       }
     `)
   })
+
+  test.each([
+    { chainId: 4217, name: "the instance's chain" },
+    { chainId: 42431, name: 'another chain' },
+  ])(
+    "keeps the session's Tempo Account once a retry of a spent limit replaces the access key on $name",
+    async (entry) => {
+      const { chainId } = entry
+      const token = '0x20c0000000000000000000000000000000000000' as const
+      const clientId = 'cli:acme-example'
+      const owner = Secp256k1.randomPrivateKey()
+      const limits = [{ limit: 5_000_000n, token }]
+      const root = TempoViem.Account.fromConfig({
+        address: 'infer',
+        owners: [TempoViem.Account.fromSecp256k1(owner)],
+      })
+      const account = root.address
+      /** Returns an access key on `chainId` that the account authorized. */
+      const create = (chainId: number) => ({
+        ...createAccessKey({ chainId, limits, owner }),
+        account,
+      })
+      let granted: KeyAuthorization.Rpc | undefined
+      // The user approves the device grant at once, so the account signs the requested access key.
+      const tempoId = Http.createServer((request, response) => {
+        let body = ''
+        request.on('data', (chunk) => (body += chunk))
+        request.on('end', () => {
+          const encoded = new URLSearchParams(body).get('key_authorization')
+          if (encoded) {
+            const requested = JSON.parse(Base64.toString(encoded)) as {
+              address: Address.Address
+              expiry: number
+            }
+            const authorization = KeyAuthorization.from({
+              account,
+              address: requested.address,
+              chainId: BigInt(chainId),
+              expiry: requested.expiry,
+              limits,
+              type: 'secp256k1',
+            })
+            const config = root.config!
+            const payload = AccountConfig.getSignPayload({
+              account,
+              config,
+              payload: KeyAuthorization.getSignPayload(authorization),
+            })
+            granted = KeyAuthorization.toRpc(
+              KeyAuthorization.from(authorization, {
+                signature: {
+                  account,
+                  config,
+                  signatures: [
+                    {
+                      signature: Secp256k1.sign({ payload, privateKey: owner }),
+                      type: 'secp256k1',
+                    },
+                  ],
+                  type: 'configurable',
+                },
+              }),
+            )
+          }
+          const claims = {
+            aud: clientId,
+            email: 'user@example.com',
+            exp: Math.floor(Date.now() / 1000) + 3600,
+            iss: url,
+            sub: 'user_1',
+          }
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(
+            JSON.stringify(
+              request.url === '/device/code'
+                ? {
+                    device_code: 'device-code',
+                    expires_in: 600,
+                    interval: 1,
+                    user_code: 'ABCD-EFGH',
+                    verification_uri: url + '/device',
+                  }
+                : {
+                    access_token: 'new-access-token',
+                    account,
+                    expires_in: 3600,
+                    id_token:
+                      'e30.' +
+                      Base64.fromString(JSON.stringify(claims), {
+                        pad: false,
+                        url: true,
+                      }) +
+                      '.e30',
+                    key_authorization: granted,
+                    token_type: 'Bearer',
+                  },
+            ),
+          )
+        })
+      })
+      await new Promise<void>((resolve) =>
+        tempoId.listen(0, '127.0.0.1', resolve),
+      )
+      onTestFinished(
+        () => new Promise<void>((resolve) => tempoId.close(() => resolve())),
+      )
+      const url =
+        'http://127.0.0.1:' + (tempoId.address() as { port: number }).port
+      const store = Store.memory()
+      await store.setItem(
+        'tempo-id:session:' + JSON.stringify([url, clientId, 4217]),
+        {
+          state: {
+            session: {
+              accessKey: create(4217),
+              ...(chainId === 4217
+                ? {}
+                : {
+                    accessKeys: [create(chainId)],
+                  }),
+              accessToken: 'access-token',
+              account: TempoAccount.serialize(
+                TempoAccount.from({
+                  ...root,
+                  keys: [
+                    { address: root.owners[0]!.address, type: 'secp256k1' },
+                  ],
+                  owner: 'secp256k1',
+                  realm: { id: 'default', name: 'Default' },
+                }),
+              ),
+              expiresAt: Date.now() + 60 * 60 * 1000,
+              user: { email: 'user@example.com', id: 'user_1' },
+            },
+          },
+          version: 0,
+        },
+      )
+      const sent: string[] = []
+      const node = payTransport({
+        filledChain: Hex.fromNumber(chainId),
+        sent,
+        sponsored: true,
+      })({})
+      let refuse = true
+      const accounts = Accounts.create({
+        chain: 4217,
+        clientId,
+        plugins: [
+          device({ onCode: () => {} }),
+          viem(() => ({
+            transport: custom(
+              {
+                async request(args) {
+                  if (args.method === 'eth_fillTransaction' && refuse) {
+                    refuse = false
+                    throw Object.assign(
+                      new Error(
+                        'execution reverted: Account keychain error: SpendingLimitExceeded(SpendingLimitExceeded)',
+                      ),
+                      { code: 3, data: '0x8a9e71ea' },
+                    )
+                  }
+                  if (args.method === 'eth_chainId')
+                    return Hex.fromNumber(chainId)
+                  // The access key spent its whole limit.
+                  if (args.method === 'eth_call') return '0x' + '00'.repeat(64)
+                  return await node.request(args)
+                },
+              },
+              { retryCount: 0 },
+            ),
+          })),
+        ],
+        store,
+        url,
+      })
+      const before = await accounts.session.get()
+
+      await accounts.viem({ chainId }).token.transferSync({
+        amount: 3_000_000n,
+        to: '0x0000000000000000000000000000000000000001',
+        token,
+      })
+
+      const after = await accounts.session.get()
+      expect({
+        account: after?.account?.address === before!.account!.address,
+        replaced: [after?.accessKey, ...(after?.accessKeys ?? [])].some(
+          (held) => held?.keyAuthorization.keyId === granted?.keyId,
+        ),
+      }).toMatchInlineSnapshot(`
+      {
+        "account": true,
+        "replaced": true,
+      }
+    `)
+    },
+  )
 
   test('requests a new access key at a retry for the old lifetime or expiry, and for at least the time that the approval and the deposit can take', async () => {
     const token = '0x20c0000000000000000000000000000000000001' as const

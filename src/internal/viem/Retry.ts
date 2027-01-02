@@ -8,7 +8,7 @@
  * @module
  */
 import { Address, Value } from 'ox'
-import { TokenId } from 'ox/tempo'
+import { AccountConfig, SignatureEnvelope, TokenId } from 'ox/tempo'
 import {
   type BaseError,
   decodeFunctionData,
@@ -22,6 +22,7 @@ import {
 import { Abis, ExecutionError } from 'viem/tempo'
 import { type ActorRefFrom, assign, createActor, setup, waitFor } from 'xstate'
 import { RequestError } from '../../Accounts.js'
+import type * as Session from '../../Session.js'
 import * as FeeAllowance from '../FeeAllowance.js'
 import * as Signal from '../Signal.js'
 
@@ -1274,6 +1275,64 @@ export declare namespace accepts {
     /** The holder of the replacement's access key. */
     replacement: keeps.Holder
   }
+}
+
+/**
+ * Returns the Tempo Account of the session that a retry replaces, if `accessKey` acts for it on the
+ * instance's chain, so the new session holds it with no read. An approval can change the account's
+ * configuration, such as an upgrade. The signature of a new access key's authorization holds the
+ * current configuration, so a change of it returns `undefined`.
+ *
+ * @example
+ * ```ts
+ * const account = Retry.account({ accessKey, chainId: 4217, session: before })
+ * ```
+ */
+export function account(options: account.Options): account.ReturnType {
+  const { accessKey, chainId, session } = options
+  const held = session.account
+  // The account belongs to the chain of the session's access key, or without one to the instance's.
+  if (
+    !held ||
+    Number(session.accessKey?.chainId ?? chainId) !== chainId ||
+    Number(accessKey.chainId) !== chainId ||
+    !Address.isEqual(held.address, accessKey.account)
+  )
+    return undefined
+
+  // A retry on another chain leaves the session's access key in place, and its account too.
+  const { keyId, signature: signed } = accessKey.keyAuthorization
+  const previous = session.accessKey?.keyAuthorization.keyId
+  if (previous && Address.isEqual(previous, keyId)) return held
+
+  // An approval can upgrade the account right after its own key signs, so that signature proves no
+  // configuration.
+  const signature = SignatureEnvelope.fromRpc(signed)
+  if (!held.config || signature.type !== 'configurable') return undefined
+  return AccountConfig.getCommitment(held.config) ===
+    AccountConfig.getCommitment(signature.config)
+    ? held
+    : undefined
+}
+
+export declare namespace account {
+  type Options = {
+    /** The access key of the new session on the instance's chain, with its signed authorization. */
+    accessKey: Pick<
+      NonNullable<Session.Session['accessKey']>,
+      'account' | 'chainId' | 'keyAuthorization'
+    >
+    /** The instance's chain. */
+    chainId: number
+    /** The session that the retry replaces. */
+    session: {
+      accessKey?: Options['accessKey'] | undefined
+      account?: Session.Session['account']
+    }
+  }
+
+  /** The account, or `undefined` if the new session must read its own. */
+  type ReturnType = Session.Session['account']
 }
 
 /**

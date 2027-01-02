@@ -119,7 +119,8 @@ export type TempoIdSession = Tokens & {
    * that the user selected, else the oldest. Absent where the sign-in read no account, such as a
    * sign-in through a redirect, a dialog, or a device, and after a `switchChain` of a session with
    * access keys. `accounts.account.get` reads it. A read that the session's access token
-   * authenticates, on the instance's chain, saves it in the session.
+   * authenticates, on the instance's chain, saves it in the session. A transaction's request for a
+   * new access key keeps it if the signature of that access key holds the account's configuration.
    */
   account?: TempoAccount.TempoAccount | undefined
   /**
