@@ -2,8 +2,10 @@
  * Tests the `push` payment of a charge: which challenge the payment page pays, and its credential.
  * @module
  */
+import * as Esbuild from 'esbuild'
 import { Challenge, Credential } from 'mppx'
 import { Attribution } from 'mppx/tempo'
+import * as Path from 'node:path'
 import { TempoAddress } from 'ox/tempo'
 import { describe, expect, test } from 'vite-plus/test'
 import * as Charge from './Charge.js'
@@ -25,6 +27,29 @@ function challenge(
     request: { amount: '500000', currency: pathUsd, recipient, ...request },
   })
 }
+
+describe('module', () => {
+  test('bundles no server module of mppx in React Native, where Metro keeps each import and has no Node built-ins', async () => {
+    // A server module of mppx can import a Node built-in, such as `node:util`, which fails Metro's
+    // build. Metro reads no `sideEffects`, so the bundle holds each module that an import reaches.
+    const output = await Esbuild.build({
+      bundle: true,
+      conditions: ['react-native'],
+      entryPoints: [Path.resolve(import.meta.dirname, 'Charge.ts')],
+      format: 'esm',
+      ignoreAnnotations: true,
+      logLevel: 'silent',
+      metafile: true,
+      platform: 'browser',
+      write: false,
+    })
+
+    const modules = Object.keys(output.metafile.inputs)
+      .map((path) => path.split('/mppx/dist/')[1])
+      .filter((path) => path?.split('/').includes('server'))
+    expect(modules).toMatchInlineSnapshot(`[]`)
+  })
+})
 
 describe('transfer', () => {
   test('returns the transfer of a charge, with the memo of its challenge', () => {
@@ -66,6 +91,20 @@ describe('transfer', () => {
     })
 
     expect(named?.memo === anonymous?.memo).toBe(false)
+  })
+
+  test("encodes the memo as mppx's own charge does", () => {
+    const offer = Challenge.from({ ...challenge(), realm: 'mpp.tést' })
+
+    const transfer = Charge.transfer(offer, { chainId: 4217, clientId: 'app' })
+
+    expect(transfer?.memo).toBe(
+      Attribution.encode({
+        challengeId: offer.id,
+        clientId: 'app',
+        serverId: offer.realm,
+      }),
+    )
   })
 
   test('resolves a currency and a recipient in the Tempo format', () => {
