@@ -137,6 +137,28 @@ describe('device', () => {
     }
   })
 
+  test('request throws a TypeError before any request for the address of an `account` without an access key', async () => {
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'cli:acme-example',
+      plugins: [device({ onCode: () => {} })],
+      store: Store.memory(),
+      // No Tempo ID listens at the URL, so a code request would throw `Accounts.RequestError`.
+      url: 'http://127.0.0.1:9',
+    })
+
+    const error = await accounts.device
+      .request({
+        account: '0x0000000000000000000000000000000000000001',
+        challenge: 'example',
+      })
+      .catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(
+      `[TypeError: Conflicting options: \`account\` names the Tempo Account of an access key, which the grant does not request. Pass \`accessKey\`, or remove \`account\`.]`,
+    )
+  })
+
   test('signIn names the access key `Unknown device` in a Cloudflare Worker, whose `node:os` returns `localhost` as each hostname', async () => {
     // The server records the `device` parameter of each code request, and refuses the request.
     const devices: (string | null)[] = []

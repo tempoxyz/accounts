@@ -397,6 +397,8 @@ export function device(options: device.Options = {}) {
          *
          * @throws {Accounts.RequestError} As `device.signIn` throws it.
          * @throws {Plugins.device.OnCodeRequiredError} Without the plugin's `onCode`.
+         * @throws {TypeError} Before any request, for the address of an `account` without an access
+         *   key, such as with a `challenge` alone.
          *
          * @example
          * ```ts
