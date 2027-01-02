@@ -62,6 +62,8 @@ A double click sends one request, since a second call of the same parameters wit
 
 In a browser without a connection, <SourceLink name="signIn" path="src/plugins/redirect.ts">`redirect.signIn`</SourceLink> keeps the page, and throws <SourceLink name="RequestError" path="src/Accounts.ts">`Accounts.RequestError`</SourceLink> with `server_error` and status 0.
 
+If the plugin's scripts do not load, such as on a network that drops requests, the click or the return throws the same error. At the return, the code stays in the address bar, so a reload completes the sign-in.
+
 If the app did not request the code, the plugin removes it from the redirect URI without a token exchange. It does not add missing query parameters from the redirect URI. A page at another path keeps its own `code`, such as the callback of another provider, unless its `iss` names Tempo ID.
 
 If Tempo ID refuses the return, such as at the user's denial, <SourceLink name="useSession" path="src/react/index.ts">`accounts.useSession`</SourceLink> throws the <SourceLink name="RequestError" path="src/Accounts.ts">`Accounts.RequestError`</SourceLink> to the nearest error boundary. Without one, React removes the page. The boundary shows the refusal and the sign-in again.

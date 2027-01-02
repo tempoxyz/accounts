@@ -410,7 +410,8 @@ export declare namespace useOutcomes {
 
 /**
  * Shows the error that `useSession` throws, such as a refused redirect's, in place of the controls.
- * React takes an error boundary only as a class.
+ * "Try again" mounts the controls again, which restores the session again. React takes an error
+ * boundary only as a class.
  */
 class Boundary extends React.Component<Boundary.Props, Boundary.State> {
   static getDerivedStateFromError(error: unknown): Boundary.State {
@@ -422,7 +423,17 @@ class Boundary extends React.Component<Boundary.Props, Boundary.State> {
   override render() {
     const { text } = this.state
     if (text === undefined) return this.props.children
-    return <output id="failure">{text}</output>
+    return (
+      <>
+        <output id="failure">{text}</output>
+        <button
+          onClick={() => this.setState({ text: undefined })}
+          type="button"
+        >
+          Try again
+        </button>
+      </>
+    )
   }
 }
 
