@@ -1652,7 +1652,8 @@ export type Accounts<
        *
        * @throws {RequestError} On the callback's page of a redirect sign-in, when the callback
        *   carries no valid code, or the token endpoint refuses the code, with the codes that
-       *   `redirect.signIn` lists.
+       *   `redirect.signIn` lists. Also with `server_error` and status 0, when the plugin's scripts
+       *   do not load. The next call then completes the sign-in.
        * @throws {Error} The store's error, when the first read of the saved session fails, such
        *   as a device's secure store while the device is locked, before any change sets a session.
        *   The status stays `pending`, and the next call reads the store again. A saved record that

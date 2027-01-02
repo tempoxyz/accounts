@@ -19,6 +19,21 @@ import * as TempoId from '../TempoId.js'
 /** The URL of the redirect page, which is its redirect URI. */
 const url = `${Apps.web.url}${Apps.web.paths.redirect}`
 
+/** The scripts of the redirect actions, which the page loads on demand. */
+const scripts = /\/redirect-[\w-]+\.js$/
+
+/** The outcome of an action whose scripts fail to load. */
+const unloaded = {
+  state: 'rejected',
+  value: {
+    code: 'server_error',
+    message:
+      'The scripts of the sign-in did not load. Check the connection, then load the page again.',
+    name: 'Accounts.RequestError',
+    status: 0,
+  },
+}
+
 /** The URL of the open page. */
 const openUrl = `${Apps.web.url}${Apps.web.paths.open}`
 
@@ -495,6 +510,134 @@ test.describe('redirect', () => {
       await expect(page.locator('#failure')).toHaveCount(0)
       await capture('signed out')
     })
+  })
+
+  test('rejects a sign-in whose scripts fail to load in a browser that reports a connection with server_error, and leaves at the next click', async ({
+    capture,
+    errors,
+    page,
+  }) => {
+    await page.goto(url)
+    await expect(page.locator('#status')).toHaveText('signedOut')
+    await page.route(scripts, (route) => route.abort('connectionreset'))
+
+    await test.step('prefetches nothing, and throws nothing', async () => {
+      expect(await Playwright.run(page, { name: 'Prefetch' })).toEqual({
+        state: 'fulfilled',
+        value: [],
+      })
+      await capture('prefetched nothing')
+    })
+
+    await test.step('rejects, and stays on the page', async () => {
+      expect(await page.evaluate(() => navigator.onLine)).toBe(true)
+      expect(await Playwright.run(page, { name: 'Sign in' })).toMatchObject(
+        unloaded,
+      )
+      expect(page.url()).toBe(url)
+      await capture('sign-in refused')
+    })
+
+    await test.step('leaves for Tempo ID once the scripts load', async () => {
+      await page.unroute(scripts)
+      await Playwright.start(page, { name: 'Sign in' })
+      await page.waitForURL(`${TempoId.url}/**`)
+      await capture('Tempo ID')
+    })
+
+    // The browser logs each load that failed.
+    errors.splice(0)
+  })
+
+  test('throws server_error at a return whose scripts fail to load, and completes the sign-in at the next restore of the page', async ({
+    capture,
+    code,
+    email,
+    errors,
+    page,
+  }) => {
+    const exchanges: string[] = []
+    page.on('request', (request) => {
+      if (request.url() === `${TempoId.url}/oauth2/token`)
+        exchanges.push(request.method())
+    })
+    await page.goto(url)
+    await expect(page.locator('#status')).toHaveText('signedOut')
+    await Playwright.start(page, { name: 'Sign in' })
+    await page.waitForURL(`${TempoId.url}/**`)
+
+    await test.step('throws from `useSession`, and keeps the callback in the URL', async () => {
+      await page.route(scripts, (route) => route.abort('connectionreset'))
+      await Playwright.signIn(page, { code, email })
+      await expect(page.locator('#failure')).toBeVisible()
+
+      expect(await Playwright.failure(page)).toMatchObject(unloaded.value)
+      expect(new URL(page.url()).searchParams.has('code')).toBe(true)
+      expect(exchanges).toEqual([])
+      await capture('scripts failed to load')
+    })
+
+    await test.step('redeems the code once at the next mount, with no reload', async () => {
+      await page.unroute(scripts)
+      await page.getByRole('button', { name: 'Try again' }).click()
+
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await expect(page.locator('#account')).toBeVisible()
+      await expect(page.locator('#email')).toHaveText(email)
+      expect(exchanges).toEqual(['POST'])
+      expect(page.url()).toBe(url)
+      await capture('signed in')
+    })
+
+    // The browser logs each load that failed.
+    errors.splice(0)
+  })
+
+  test('completes no sign-in of a return whose scripts failed to load after another tab signs out', async ({
+    capture,
+    code,
+    context,
+    email,
+    errors,
+    page,
+  }) => {
+    const exchanges: string[] = []
+    await page.goto(url)
+    await Playwright.start(page, { name: 'Sign in' })
+    await Playwright.signIn(page, { code, email })
+    await expect(page.locator('#status')).toHaveText('signedIn')
+    const other = await context.newPage()
+    await other.goto(url)
+    await expect(other.locator('#status')).toHaveText('signedIn')
+
+    await test.step('throws at the return of a second sign-in', async () => {
+      page.on('request', (request) => {
+        if (request.url() === `${TempoId.url}/oauth2/token`)
+          exchanges.push(request.method())
+      })
+      await Playwright.start(page, { name: 'Sign in' })
+      await page.waitForURL(`${TempoId.url}/**`)
+      await page.route(scripts, (route) => route.abort('connectionreset'))
+      await Playwright.approve(page)
+      await expect(page.locator('#failure')).toBeVisible()
+
+      expect(await Playwright.failure(page)).toMatchObject(unloaded.value)
+      await capture('scripts failed to load')
+    })
+
+    await test.step('stays signed out at the next mount', async () => {
+      await Playwright.run(other, { name: 'Sign out' })
+      await expect(other.locator('#status')).toHaveText('signedOut')
+      await page.unroute(scripts)
+      await page.getByRole('button', { name: 'Try again' }).click()
+
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      expect(exchanges).toEqual([])
+      await capture('signed out')
+    })
+
+    // The browser logs each load that failed.
+    errors.splice(0)
   })
 
   test('sends the redirect URI that the app sets while a silent sign-in reads the store', async ({

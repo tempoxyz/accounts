@@ -4571,7 +4571,7 @@ describe('redirect', () => {
           '    store: Store.file(process.argv[2]),',
           "    url: 'http://127.0.0.1:9',",
           '  })',
-          '  return await accounts.session.get().then((session) => session?.user?.email ?? null, (error) => error.code)',
+          '  return await accounts.session.get().then((session) => session?.user?.email ?? null, (error) => [error.name, error.code, error.status, error.cause?.code])',
           '}',
           'console.log(JSON.stringify({',
           "  code: await visit('https://app.example/offer?code=SUMMER'),",
@@ -4588,7 +4588,8 @@ describe('redirect', () => {
     })
 
     try {
-      // Without the file of the redirect actions, each page that loads them fails.
+      // Without the file of the redirect actions, each page that loads them fails with `server_error`,
+      // whose cause is the failed load.
       const actions = Fs.readdirSync(directory).filter((name) =>
         name.startsWith('redirect-'),
       )
@@ -4620,8 +4621,18 @@ describe('redirect', () => {
         {
           "code": "user@example.com",
           "otherProvider": "user@example.com",
-          "redirectUri": "ERR_MODULE_NOT_FOUND",
-          "returned": "ERR_MODULE_NOT_FOUND",
+          "redirectUri": [
+            "Accounts.RequestError",
+            "server_error",
+            0,
+            "ERR_MODULE_NOT_FOUND",
+          ],
+          "returned": [
+            "Accounts.RequestError",
+            "server_error",
+            0,
+            "ERR_MODULE_NOT_FOUND",
+          ],
           "state": "user@example.com",
         }
       `)

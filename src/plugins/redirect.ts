@@ -122,8 +122,12 @@ export function redirect(options: redirect.Options = {}) {
   // A page load completes each instance's redirect once, so a later `session.get()` never applies it
   // again. Each call that starts before the completion settles receives its refusal, and a later
   // call receives none. An instance's configuration keys it, so instances that share the plugin keep
-  // their own.
-  const completing = new WeakMap<Plugin.Context['config'], Promise<void>>()
+  // their own. After a failed load of the redirect actions, which read nothing of the callback, it
+  // holds `unloaded`, so the next `session.get()` completes the redirect.
+  const completing = new WeakMap<
+    Plugin.Context['config'],
+    Promise<void> | 'unloaded'
+  >()
   // The pending sign-in with `open` of each instance, which a sign-in of the same parameters, chain
   // and count of sign-outs joins. It keeps a snapshot of the parameters, so a later change of the
   // caller's object never matches the pending one.
@@ -373,8 +377,9 @@ export function redirect(options: redirect.Options = {}) {
          * `redirect.signIn` opens loads them from the browser's cache. Returns their URLs. Outside
          * a browser, it prefetches nothing. Never throws. Only a page on Tempo ID's site gains from
          * it, since a browser partitions its cache by site. The instance reads the list once, so
-         * a later call, such as at each render, sends no request. After a failed read, the next
-         * call, or a call after a change of `url`, reads the list again.
+         * a later call, such as at each render, sends no request. After a failed read, or a failed
+         * load of the plugin's own scripts, it returns no URLs, and the next call reads the list
+         * again, as does a call after a change of `url`.
          *
          * @example
          * ```ts
@@ -388,19 +393,14 @@ export function redirect(options: redirect.Options = {}) {
 
           // The read uses the configuration of the call, also if it changes before the read settles.
           const snapshot = { ...config }
-          const read: Promise<readonly string[]> =
-            import('../actions/redirect.js')
-              .then((RedirectActions) => RedirectActions.prefetch(snapshot))
-              .then(
-                (urls) => {
-                  if (urls.length === 0) drop(config, read)
-                  return urls
-                },
-                (error: unknown) => {
-                  drop(config, read)
-                  throw error
-                },
-              )
+          const read: Promise<readonly string[]> = loadActions()
+            .then((RedirectActions) => RedirectActions.prefetch(snapshot))
+            // The sign-in page loads its assets itself, so a failed load prefetches none.
+            .catch(() => [])
+            .then((urls) => {
+              if (urls.length === 0) drop(config, read)
+              return urls
+            })
           prefetched.set(config, { read, url })
           return read
         },
@@ -465,6 +465,8 @@ export function redirect(options: redirect.Options = {}) {
          *     page loads, such as the default.
          *   - Without `open`, with `server_error` and status 0, in a browser without a connection,
          *     before the page leaves.
+         *   - With `server_error` and status 0, when the plugin's scripts, which load on demand, do
+         *     not load, with the failed load as its `cause`. The next call loads them again.
          *   - Without `open`, before the navigation, when `par` is `true` and `POST /oauth2/par`
          *     refuses a pushed request, with its `reason`:
          *     [`invalid_client`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#invalid_client),
@@ -529,7 +531,10 @@ export function redirect(options: redirect.Options = {}) {
          *     an unexpected failure of the redemption. Retry the request.
          *
          *   Without `open`, `session.get()` on the callback's page throws the refusals of the
-         *   callback and of the redemption instead. If the callback matches stored state but lacks
+         *   callback and of the redemption instead. If the plugin's scripts do not load there, it
+         *   throws `server_error` with status 0 and redeems no code. The callback stays in the
+         *   URL, so a reload, or the next `session.get()` without a sign-out before it, completes
+         *   the sign-in. If the callback matches stored state but lacks
          *   a code, error, or guest selection, it throws `invalid_request` with the `field` `code`.
          *   It throws `invalid_request` when the store
          *   holds no state of the redirect whose code the tab redeemed, such as after another tab
@@ -847,7 +852,7 @@ export function redirect(options: redirect.Options = {}) {
                 'The browser is offline, so the sign-in receives no response. Check the connection, then sign in again.',
               status: 0,
             })
-          const actions = import('../actions/redirect.js')
+          const actions = loadActions()
           void actions.catch(() => undefined)
           return actions
         }
@@ -1267,6 +1272,10 @@ export function redirect(options: redirect.Options = {}) {
         hintWrites.set(context.config, write)
       },
       async afterSignOut(context) {
+        // The sign-out follows the sign-in of a callback whose actions did not load, so no later
+        // `session.get()` of the page completes it.
+        if (completing.get(context.config) === 'unloaded')
+          completing.set(context.config, Promise.resolve())
         // Another tab's sign-out, also from an instance without this plugin, removes the email too.
         // A sign-in that commits before a delayed hook runs keeps its email.
         if (context.session.get()) return
@@ -1293,7 +1302,7 @@ export function redirect(options: redirect.Options = {}) {
               // Only a page in a window holds a redirect's callback.
               if (typeof location === 'undefined') return Promise.resolve()
               const pending = completing.get(context.config)
-              if (pending) return pending
+              if (pending && pending !== 'unloaded') return pending
               // Skip loading redirect actions when the page is no callback and this store has not
               // already started completing a callback on this page.
               const store = DefaultStore.get(context.config.store)
@@ -1335,27 +1344,33 @@ export function redirect(options: redirect.Options = {}) {
                 // A page holds one result for each app and chain, a failure too, which applies once.
                 // Only a silent redirect reads the sign-out mark, beside the code exchange. A sign-out
                 // that starts after the change overtakes the change, and the commit revokes its tokens.
-                const RedirectActions = await import('../actions/redirect.js')
-                const result = await RedirectActions.complete(config, {
-                  signedOut: () => context.session.signedOut(),
-                }).catch(async (error: unknown) => {
-                  if (typeof error === 'object' && error !== null) {
-                    const applying = applied.get(error)
-                    if (applying) {
-                      // Of the failures, only a guest selection saves a session.
-                      if (SignIn.guestSelected(context, error))
-                        await adopt(applying)
-                      return undefined
+                const loaded = await loadActions().then(
+                  (actions) => ({ actions }),
+                  (error: unknown) => ({ error, unloaded: true as const }),
+                )
+                if ('error' in loaded) return loaded
+                const result = await loaded.actions
+                  .complete(config, {
+                    signedOut: () => context.session.signedOut(),
+                  })
+                  .catch(async (error: unknown) => {
+                    if (typeof error === 'object' && error !== null) {
+                      const applying = applied.get(error)
+                      if (applying) {
+                        // Of the failures, only a guest selection saves a session.
+                        if (SignIn.guestSelected(context, error))
+                          await adopt(applying)
+                        return undefined
+                      }
+                      applied.set(error, saved)
                     }
-                    applied.set(error, saved)
-                  }
-                  // The user selected "Continue as guest", which issues no tokens.
-                  if (SignIn.guestSelected(context, error))
-                    return 'guest' as const
-                  // A silent sign-in that found no Tempo ID session restores no session, and no error.
-                  if (SignIn.silentRefusal(error)) return undefined
-                  return { error }
-                })
+                    // The user selected "Continue as guest", which issues no tokens.
+                    if (SignIn.guestSelected(context, error))
+                      return 'guest' as const
+                    // A silent sign-in that found no Tempo ID session restores no session, and no error.
+                    if (SignIn.silentRefusal(error)) return undefined
+                    return { error }
+                  })
                 if (result === 'guest') {
                   await SignIn.guest(context, { change })
                   return undefined
@@ -1398,10 +1413,14 @@ export function redirect(options: redirect.Options = {}) {
                 )
                 // The refusal follows the authorization, so a sign-out hook that reads the access
                 // token never waits for the refusal that awaits the hook.
-                if (refusal) await change.fail(refusal.error)
+                if (!refusal) return
+                if ('unloaded' in refusal && !change.overtaken())
+                  completing.set(context.config, 'unloaded')
+                await change.fail(refusal.error)
               })().finally(() => {
                 settle()
-                completing.set(context.config, Promise.resolve())
+                if (completing.get(context.config) === completion)
+                  completing.set(context.config, Promise.resolve())
               })
               completing.set(context.config, completion)
               return completion
@@ -1477,6 +1496,24 @@ function hasCallback(config: Plugin.Context['config']) {
   return Callback.returned(url, {
     issuer: Api.issuer(config),
     redirectUris: [config.redirectUri ?? url.origin],
+  })
+}
+
+/**
+ * Loads the redirect actions, which the plugin loads on demand. A failed load throws a `RequestError`
+ * with `server_error` and status 0, as a request without a response does, and the failure as its
+ * `cause`. `navigator.onLine` is `true` on a network that drops each request, so the failure
+ * decides, not that flag. The next call loads the actions again.
+ */
+function loadActions() {
+  return import('../actions/redirect.js').catch((cause: unknown): never => {
+    throw new RequestError({
+      cause,
+      code: 'server_error',
+      message:
+        'The scripts of the sign-in did not load. Check the connection, then load the page again.',
+      status: 0,
+    })
   })
 }
 
