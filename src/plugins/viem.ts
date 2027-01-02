@@ -3348,33 +3348,36 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               (entry): entry is NonNullable<typeof entry> =>
                 !!entry && Number(entry.chainId) !== chainId,
             )
-            // The sign-in reads no account, so the new session keeps the one that the new access key
-            // acts for.
-            const account =
-              next.account ??
-              (next.accessKey && !Session.guest(held)
-                ? Retry.account({ accessKey: next.accessKey, session: held })
-                : undefined)
-            const replacement = account ? { ...next, account } : next
             // The session follows the instance's chain, so an access key on another chain, such as a
             // named chain's client, or after a switch during the sign-in, waits in `accessKeys`.
             const moved = InternalSession.toChain(
-              others.length
-                ? { ...replacement, accessKeys: others }
-                : replacement,
+              others.length ? { ...next, accessKeys: others } : next,
               { chainId: context.chain.get() },
             )
+            // The sign-in reads no account, so the session keeps the one that its access key acts for.
+            const account =
+              moved.accessKey && !moved.account && !Session.guest(held)
+                ? Retry.account({
+                    accessKey: moved.accessKey,
+                    chainId: context.chain.get(),
+                    session: held,
+                  })
+                : undefined
             // An access key on another chain than the instance's leaves the account that the
             // instance read on its own chain in place.
             committing = change.commit(
-              moved.accessKey ||
-                moved === replacement ||
-                Session.guest(moved) ||
-                !Session.same(latest, moved) ||
-                !latest.account ||
-                latest.accessKey
-                ? moved
-                : { ...moved, account: latest.account },
+              (() => {
+                if (account && !Session.guest(moved))
+                  return { ...moved, account }
+                return moved.accessKey ||
+                  moved === next ||
+                  Session.guest(moved) ||
+                  !Session.same(latest, moved) ||
+                  !latest.account ||
+                  latest.accessKey
+                  ? moved
+                  : { ...moved, account: latest.account }
+              })(),
             )
             await committing
           }

@@ -945,13 +945,19 @@ describe('account', () => {
   function create(options: {
     account?: `0x${string}` | undefined
     chainId?: number | undefined
+    keyId?: `0x${string}` | undefined
     signature?: SignatureEnvelope.SignatureEnvelope | undefined
   }) {
-    const { account = held.address, chainId = 4217 } = options
+    const {
+      account = held.address,
+      chainId = 4217,
+      keyId = otherToken,
+    } = options
     return {
       account,
       chainId,
       keyAuthorization: {
+        keyId,
         signature: SignatureEnvelope.toRpc(
           options.signature ?? {
             account,
@@ -964,33 +970,47 @@ describe('account', () => {
     }
   }
 
+  const later = {
+    signature: {
+      account: held.address,
+      config: { ...config, version: 1n },
+      signatures: [{ signature, type: 'secp256k1' }],
+      type: 'configurable',
+    },
+  } as const
+  const session = { accessKey: create({ keyId: accessKey }), account: held }
+
   test.each([
-    ['the configuration of the account', {}, true],
-    [
-      'a later configuration, such as after an upgrade',
-      {
-        signature: {
-          account: held.address,
-          config: { ...config, version: 1n },
-          signatures: [{ signature, type: 'secp256k1' }],
-          type: 'configurable',
-        },
-      },
-      false,
-    ],
+    ['the configuration of the account', {}, session, true],
+    ['a later configuration, such as after an upgrade', later, session, false],
     [
       'the key of an account without an upgrade',
       { signature: { signature, type: 'secp256k1' } },
+      session,
       true,
     ],
-    ['another chain', { chainId: 42431 }, false],
-    ['another account', { account: pathUsd }, false],
+    [
+      'the session itself, as after a retry on another chain',
+      { ...later, keyId: accessKey },
+      session,
+      true,
+    ],
+    ['the chain where the session held none', {}, { account: held }, true],
+    ['another chain', { chainId: 42431 }, session, false],
+    [
+      'the instance’s chain, for an account of another chain',
+      {},
+      { accessKey: create({ chainId: 42431 }), account: held },
+      false,
+    ],
+    ['another account', { account: pathUsd }, session, false],
   ] as const)(
-    'keeps the account of a session for an access key of %s: %o',
-    (_, replacement, kept) => {
+    'keeps the account of a session for an access key of %s',
+    (_, replacement, session, kept) => {
       const account = Retry.account({
         accessKey: create(replacement),
-        session: { accessKey: create({}), account: held },
+        chainId: 4217,
+        session,
       })
 
       expect((account === held) === kept).toMatchInlineSnapshot(`true`)

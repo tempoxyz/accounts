@@ -1278,29 +1278,34 @@ export declare namespace accepts {
 }
 
 /**
- * Returns the Tempo Account of the session that a retry replaces, if the new access key acts for it on
- * the same chain, so the new session holds it with no read. An approval can change the account's
- * configuration, such as an upgrade. The signature of the new access key's authorization holds the
+ * Returns the Tempo Account of the session that a retry replaces, if `accessKey` acts for it on the
+ * instance's chain, so the new session holds it with no read. An approval can change the account's
+ * configuration, such as an upgrade. The signature of a new access key's authorization holds the
  * current configuration, so a change of it returns `undefined`.
  *
  * @example
  * ```ts
- * const account = Retry.account({ accessKey: next.accessKey, session: before })
+ * const account = Retry.account({ accessKey, chainId: 4217, session: before })
  * ```
  */
 export function account(options: account.Options): account.ReturnType {
-  const { accessKey, session } = options
+  const { accessKey, chainId, session } = options
   const held = session.account
-  if (!held || !session.accessKey) return undefined
+  // The account belongs to the chain of the session's access key, or without one to the instance's.
   if (
-    Number(session.accessKey.chainId) !== Number(accessKey.chainId) ||
+    !held ||
+    Number(session.accessKey?.chainId ?? chainId) !== chainId ||
+    Number(accessKey.chainId) !== chainId ||
     !Address.isEqual(held.address, accessKey.account)
   )
     return undefined
 
-  const signature = SignatureEnvelope.fromRpc(
-    accessKey.keyAuthorization.signature,
-  )
+  // A retry on another chain leaves the session's access key in place, and its account too.
+  const { keyId, signature: signed } = accessKey.keyAuthorization
+  const previous = session.accessKey?.keyAuthorization.keyId
+  if (previous && Address.isEqual(previous, keyId)) return held
+
+  const signature = SignatureEnvelope.fromRpc(signed)
   // Any other signature is the account's own key, which an account without an upgrade signs with.
   if (signature.type !== 'configurable') return held
   if (!held.config) return undefined
@@ -1312,13 +1317,18 @@ export function account(options: account.Options): account.ReturnType {
 
 export declare namespace account {
   type Options = {
-    /** The new access key, with the signature of its authorization. */
+    /** The access key of the new session on the instance's chain, with its signed authorization. */
     accessKey: Pick<
       NonNullable<Session.Session['accessKey']>,
       'account' | 'chainId' | 'keyAuthorization'
     >
-    /** The session that the retry replaces, with its account on the chain of its access key. */
-    session: Pick<Session.Session, 'accessKey' | 'account'>
+    /** The instance's chain. */
+    chainId: number
+    /** The session that the retry replaces. */
+    session: {
+      accessKey?: Options['accessKey'] | undefined
+      account?: Session.Session['account']
+    }
   }
 
   /** The account, or `undefined` if the new session must read its own. */
