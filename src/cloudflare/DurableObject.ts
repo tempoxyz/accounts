@@ -305,10 +305,10 @@ export function sessions<env>(
       ReturnType<typeof BackendSessions.operations>
     >()
     /**
-     * The sessions in the object's storage, for each transport and issuer of a Tempo ID, which the first call of
-     * the origin creates. Without a `url` of `config`, each Worker's `url` names the origin, so the
-     * object never reads a session of one Worker's Tempo ID for a Worker of another. An alarm needs
-     * none.
+     * The sessions in the object's storage, for each scope, and each transport and issuer of a Tempo
+     * ID, which the first call of the three creates. Without a `url` of `config`, each Worker's
+     * `url` names the origin, so the object never reads a session of one Worker's Tempo ID for a
+     * Worker of another. An alarm needs none.
      */
     #instances = new Map<
       string,
@@ -561,22 +561,24 @@ export function sessions<env>(
 
     /**
      * Returns the sessions of the configuration at the call's Tempo ID, which the first call of its
-     * origin creates. Later calls of the origin share them, so one instance refreshes each session.
+     * origin, issuer, and scope creates, so each sign-in requests the scope of its own Worker. The
+     * sessions of one origin share their operations, so they send one refresh of each session.
      */
     async #configure(call: sessions.Call<object>) {
-      const { scope, tempoIdUrl } = call
       const configured = await this.#config()
       const { clientId } = Rpc.parseName(this.ctx.id.name)
       // A `config` can name `scope` or `url` as `undefined`, such as from an unset binding, so
       // each falls back to the Worker's instance.
-      const url = configured.url ?? tempoIdUrl
+      const scope = configured.scope ?? call.scope
+      const url = configured.url ?? call.tempoIdUrl
       const issuer = configured.issuer ?? call.issuer
       const origin = new URL(Accounts.from({ clientId, url }).url).origin
       const key = JSON.stringify([
         origin,
         issuer ? new URL(issuer).origin : origin,
+        scope,
       ])
-      // No await follows the read, so concurrent calls of the origin share one instance.
+      // No await follows the read, so concurrent calls of the same settings share one instance.
       const existing = this.#instances.get(key)
       if (existing) return existing
       const operations =
@@ -588,7 +590,7 @@ export function sessions<env>(
         issuer,
         // The object outlives the call, so the revocation of an expired session delays no read.
         keySet: { defer: (promise) => this.ctx.waitUntil(promise) },
-        scope: configured.scope ?? scope,
+        scope,
         url,
       }).config
       const instance = {
