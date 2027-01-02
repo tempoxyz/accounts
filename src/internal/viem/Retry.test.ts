@@ -984,10 +984,10 @@ describe('account', () => {
     ['the configuration of the account', {}, session, true],
     ['a later configuration, such as after an upgrade', later, session, false],
     [
-      'the key of an account without an upgrade',
+      'the account’s own key, which an upgrade can follow',
       { signature: { signature, type: 'secp256k1' } },
       session,
-      true,
+      false,
     ],
     [
       'the session itself, as after a retry on another chain',

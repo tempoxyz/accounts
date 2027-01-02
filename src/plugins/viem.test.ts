@@ -28,7 +28,7 @@ import {
   P256,
   Secp256k1,
 } from 'ox'
-import { KeyAuthorization, TxEnvelopeTempo } from 'ox/tempo'
+import { AccountConfig, KeyAuthorization, TxEnvelopeTempo } from 'ox/tempo'
 import {
   type BaseError,
   RpcRequestError,
@@ -3305,9 +3305,16 @@ describe('viem', () => {
       const clientId = 'cli:acme-example'
       const owner = Secp256k1.randomPrivateKey()
       const limits = [{ limit: 5_000_000n, token }]
-      const account = Address.fromPublicKey(
-        Secp256k1.getPublicKey({ privateKey: owner }),
-      )
+      const root = TempoViem.Account.fromConfig({
+        address: 'infer',
+        owners: [TempoViem.Account.fromSecp256k1(owner)],
+      })
+      const account = root.address
+      /** Returns an access key on `chainId` that the account authorized. */
+      const create = (chainId: number) => ({
+        ...createAccessKey({ chainId, limits, owner }),
+        account,
+      })
       let granted: KeyAuthorization.Rpc | undefined
       // The user approves the device grant at once, so the account signs the requested access key.
       const tempoId = Http.createServer((request, response) => {
@@ -3321,18 +3328,32 @@ describe('viem', () => {
               expiry: number
             }
             const authorization = KeyAuthorization.from({
+              account,
               address: requested.address,
               chainId: BigInt(chainId),
               expiry: requested.expiry,
               limits,
               type: 'secp256k1',
             })
+            const config = root.config!
+            const payload = AccountConfig.getSignPayload({
+              account,
+              config,
+              payload: KeyAuthorization.getSignPayload(authorization),
+            })
             granted = KeyAuthorization.toRpc(
               KeyAuthorization.from(authorization, {
-                signature: Secp256k1.sign({
-                  payload: KeyAuthorization.getSignPayload(authorization),
-                  privateKey: owner,
-                }),
+                signature: {
+                  account,
+                  config,
+                  signatures: [
+                    {
+                      signature: Secp256k1.sign({ payload, privateKey: owner }),
+                      type: 'secp256k1',
+                    },
+                  ],
+                  type: 'configurable',
+                },
               }),
             )
           }
@@ -3386,17 +3407,19 @@ describe('viem', () => {
         {
           state: {
             session: {
-              accessKey: createAccessKey({ chainId: 4217, limits, owner }),
+              accessKey: create(4217),
               ...(chainId === 4217
                 ? {}
                 : {
-                    accessKeys: [createAccessKey({ chainId, limits, owner })],
+                    accessKeys: [create(chainId)],
                   }),
               accessToken: 'access-token',
               account: TempoAccount.serialize(
-                TempoAccount.deserialize({
-                  address: account,
-                  keys: [{ address: account, type: 'secp256k1' }],
+                TempoAccount.from({
+                  ...root,
+                  keys: [
+                    { address: root.owners[0]!.address, type: 'secp256k1' },
+                  ],
                   owner: 'secp256k1',
                   realm: { id: 'default', name: 'Default' },
                 }),

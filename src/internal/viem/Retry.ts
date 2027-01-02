@@ -1305,10 +1305,10 @@ export function account(options: account.Options): account.ReturnType {
   const previous = session.accessKey?.keyAuthorization.keyId
   if (previous && Address.isEqual(previous, keyId)) return held
 
+  // An approval can upgrade the account right after its own key signs, so that signature proves no
+  // configuration.
   const signature = SignatureEnvelope.fromRpc(signed)
-  // Any other signature is the account's own key, which an account without an upgrade signs with.
-  if (signature.type !== 'configurable') return held
-  if (!held.config) return undefined
+  if (!held.config || signature.type !== 'configurable') return undefined
   return AccountConfig.getCommitment(held.config) ===
     AccountConfig.getCommitment(signature.config)
     ? held
