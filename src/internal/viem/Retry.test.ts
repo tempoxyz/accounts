@@ -4,11 +4,14 @@
  * kind of failure.
  * @module
  */
+import { Secp256k1 } from 'ox'
+import { type KeyAuthorization, SignatureEnvelope } from 'ox/tempo'
 import { custom, http, RpcRequestError, type Transport } from 'viem'
-import { Actions } from 'viem/tempo'
+import { Account, Actions } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
 import { AccessKeyRequiredError, RequestError } from '../../Accounts.js'
 import { AccessKeyExpiredError } from '../../plugins/viem.js'
+import * as TempoAccount from '../TempoAccount.js'
 import * as Retry from './Retry.js'
 
 const accessKey = '0x0000000000000000000000000000000000000001'
@@ -924,6 +927,75 @@ describe('rest', () => {
       ]
     `)
   })
+})
+
+describe('account', () => {
+  const privateKey = Secp256k1.randomPrivateKey()
+  const signature = Secp256k1.sign({ payload: '0x1234', privateKey })
+  const owner = Account.fromSecp256k1(privateKey)
+  const held = TempoAccount.from({
+    ...Account.fromConfig({ address: 'infer', owners: [owner] }),
+    keys: [{ address: owner.address, type: 'secp256k1' }],
+    owner: 'secp256k1',
+    realm: { id: 'default', name: 'Default' },
+  })
+  const config = held.config!
+
+  /** Returns an access key on `chainId` of `account`, whose authorization holds `signature`. */
+  function create(options: {
+    account?: `0x${string}` | undefined
+    chainId?: number | undefined
+    signature?: SignatureEnvelope.SignatureEnvelope | undefined
+  }) {
+    const { account = held.address, chainId = 4217 } = options
+    return {
+      account,
+      chainId,
+      keyAuthorization: {
+        signature: SignatureEnvelope.toRpc(
+          options.signature ?? {
+            account,
+            config,
+            signatures: [{ signature, type: 'secp256k1' }],
+            type: 'configurable',
+          },
+        ),
+      } as KeyAuthorization.Rpc,
+    }
+  }
+
+  test.each([
+    ['the configuration of the account', {}, true],
+    [
+      'a later configuration, such as after an upgrade',
+      {
+        signature: {
+          account: held.address,
+          config: { ...config, version: 1n },
+          signatures: [{ signature, type: 'secp256k1' }],
+          type: 'configurable',
+        },
+      },
+      false,
+    ],
+    [
+      'the key of an account without an upgrade',
+      { signature: { signature, type: 'secp256k1' } },
+      true,
+    ],
+    ['another chain', { chainId: 42431 }, false],
+    ['another account', { account: pathUsd }, false],
+  ] as const)(
+    'keeps the account of a session for an access key of %s: %o',
+    (_, replacement, kept) => {
+      const account = Retry.account({
+        accessKey: create(replacement),
+        session: { accessKey: create({}), account: held },
+      })
+
+      expect((account === held) === kept).toMatchInlineSnapshot(`true`)
+    },
+  )
 })
 
 describe('accepts', () => {

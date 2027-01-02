@@ -8,7 +8,7 @@
  * @module
  */
 import { Address, Value } from 'ox'
-import { TokenId } from 'ox/tempo'
+import { AccountConfig, SignatureEnvelope, TokenId } from 'ox/tempo'
 import {
   type BaseError,
   decodeFunctionData,
@@ -22,6 +22,7 @@ import {
 import { Abis, ExecutionError } from 'viem/tempo'
 import { type ActorRefFrom, assign, createActor, setup, waitFor } from 'xstate'
 import { RequestError } from '../../Accounts.js'
+import type * as Session from '../../Session.js'
 import * as FeeAllowance from '../FeeAllowance.js'
 import * as Signal from '../Signal.js'
 
@@ -1274,6 +1275,54 @@ export declare namespace accepts {
     /** The holder of the replacement's access key. */
     replacement: keeps.Holder
   }
+}
+
+/**
+ * Returns the Tempo Account of the session that a retry replaces, if the new access key acts for it on
+ * the same chain, so the new session holds it with no read. An approval can change the account's
+ * configuration, such as an upgrade. The signature of the new access key's authorization holds the
+ * current configuration, so a change of it returns `undefined`.
+ *
+ * @example
+ * ```ts
+ * const account = Retry.account({ accessKey: next.accessKey, session: before })
+ * ```
+ */
+export function account(options: account.Options): account.ReturnType {
+  const { accessKey, session } = options
+  const held = session.account
+  if (!held || !session.accessKey) return undefined
+  if (
+    Number(session.accessKey.chainId) !== Number(accessKey.chainId) ||
+    !Address.isEqual(held.address, accessKey.account)
+  )
+    return undefined
+
+  const signature = SignatureEnvelope.fromRpc(
+    accessKey.keyAuthorization.signature,
+  )
+  // Any other signature is the account's own key, which an account without an upgrade signs with.
+  if (signature.type !== 'configurable') return held
+  if (!held.config) return undefined
+  return AccountConfig.getCommitment(held.config) ===
+    AccountConfig.getCommitment(signature.config)
+    ? held
+    : undefined
+}
+
+export declare namespace account {
+  type Options = {
+    /** The new access key, with the signature of its authorization. */
+    accessKey: Pick<
+      NonNullable<Session.Session['accessKey']>,
+      'account' | 'chainId' | 'keyAuthorization'
+    >
+    /** The session that the retry replaces, with its account on the chain of its access key. */
+    session: Pick<Session.Session, 'accessKey' | 'account'>
+  }
+
+  /** The account, or `undefined` if the new session must read its own. */
+  type ReturnType = Session.Session['account']
 }
 
 /**
