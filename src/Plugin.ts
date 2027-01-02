@@ -485,11 +485,12 @@ export type Context = {
      */
     status: Status
     /**
-     * Returns whether `error` is the failure of the authorization that `session.get` ran with
-     * `reauthorize: true` or with its parameters, not of a `restore` hook or of the store. Absent,
+     * Returns whether `call`, a promise that `session.get` returned for `reauthorize: true` or for
+     * its parameters, rejected in the authorization, which includes the save of its session. Returns
+     * `false` for a call that a `restore` hook or the read of the saved session rejected. Absent,
      * the caller cannot tell them apart.
      */
-    unauthorized?: ((error: unknown) => boolean) | undefined
+    unauthorized?: ((call: Promise<unknown>) => boolean) | undefined
     /**
      * Deletes the stored signed-out mark, as a sign-in does, for a sign-in that leaves the page,
      * such as `redirect.login`. The instance keeps its own copy until the page leaves. Never rejects.

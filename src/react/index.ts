@@ -108,25 +108,26 @@ export function react(options: react.Options = {}) {
               if (!args.input.reauthorize)
                 // A failed read leaves the session that `session.get` loads.
                 await context.session.reload().catch(() => undefined)
-              await instance.session
-                .get(args.input.reauthorize ? { reauthorize } : {})
-                .catch((error: unknown) => {
-                  // A sign-out or a newer sign-in overtook the restore, and the status shows it.
-                  // The class lives in `Accounts.js`, which this entry does not load, so its name
-                  // identifies it.
-                  if (
-                    error instanceof Error &&
-                    error.name === 'Accounts.SupersededError'
-                  )
-                    return undefined
-                  // A failure of the default authorization leaves the page signed out. Any other
-                  // error, such as a refused redirect callback, throws to the error boundary.
-                  if (defaulted && context.session.unauthorized?.(error)) {
-                    failed = machines.transient(error)
-                    return undefined
-                  }
-                  throw error
-                })
+              const call = instance.session.get(
+                args.input.reauthorize ? { reauthorize } : {},
+              )
+              await call.catch((error: unknown) => {
+                // A sign-out or a newer sign-in overtook the restore, and the status shows it.
+                // The class lives in `Accounts.js`, which this entry does not load, so its name
+                // identifies it.
+                if (
+                  error instanceof Error &&
+                  error.name === 'Accounts.SupersededError'
+                )
+                  return undefined
+                // A failure of the default authorization leaves the page signed out. Any other
+                // error, such as a refused redirect callback, throws to the error boundary.
+                if (defaulted && context.session.unauthorized?.(call)) {
+                  failed = machines.transient(error)
+                  return undefined
+                }
+                throw error
+              })
               const declined =
                 instance.session.status.get().status === 'signedOut'
               return { declined, transient: failed }

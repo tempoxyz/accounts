@@ -12388,6 +12388,61 @@ describe('session.fetch', () => {
 })
 
 describe('session.get', () => {
+  test('reports the calls that rejected in the authorization, also without an error object, and not those of a restore hook', async () => {
+    const hook = { rejects: false }
+    const accounts = Accounts.create({
+      // The authorization reads the access key once the restore ends.
+      accessKey: () => {
+        throw 'refused'
+      },
+      chain: 42431,
+      clientId: 'f2d1c7a4-8b6e-4c1f-9a3d-5e7b2c4d6f80',
+      plugins: [
+        Plugin.from({
+          extend: (_, context) => ({
+            unauthorized: (call: Promise<unknown>) =>
+              context.session.unauthorized?.(call),
+          }),
+          hooks: {
+            restore: () =>
+              hook.rejects ? Promise.reject('refused') : Promise.resolve(),
+          },
+          id: 'restorer',
+        }),
+      ],
+      redirectUri: 'https://app.example/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const first = accounts.session.get({ reauthorize: true })
+    const joined = accounts.session.get({ reauthorize: true })
+    const authorizations = await Promise.allSettled([first, joined])
+    hook.rejects = true
+    const restored = accounts.session.get({ reauthorize: true })
+    const restores = await Promise.allSettled([restored])
+
+    expect(
+      [...authorizations, ...restores].map((result) =>
+        result.status === 'rejected' ? result.reason : undefined,
+      ),
+    ).toMatchInlineSnapshot(`
+      [
+        "refused",
+        "refused",
+        "refused",
+      ]
+    `)
+    expect([first, joined, restored].map((call) => accounts.unauthorized(call)))
+      .toMatchInlineSnapshot(`
+      [
+        true,
+        true,
+        false,
+      ]
+    `)
+  })
+
   test('returns no session, and sends no request, with `reauthorize` for a third-party client ID', async () => {
     const requests: string[] = []
     const accounts = Accounts.create({

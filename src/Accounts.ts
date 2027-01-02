@@ -2335,9 +2335,12 @@ export function create<
   // The errors of sign-out revocations without an answer, so `connection.disconnect` tells them
   // from a failed erasure of the stored session, which can reject with the same class.
   const unanswered = new WeakSet<object>()
-  // The errors of the instance's own authorizations in `session.get`, so a caller tells them from
-  // those of a `restore` hook or of the store.
-  const unauthorizedErrors = new WeakSet<object>()
+  // The calls of `session.get` that rejected in the instance's own authorization, so a caller tells
+  // them from those that a `restore` hook or the store's first read rejected. The call identifies the
+  // failure, since an authorization can reject without an error object.
+  const unauthorizedCalls = new WeakSet<Promise<unknown>>()
+  // The call that runs the authorization of each call that shares it.
+  const sharedCalls = new WeakMap<Promise<unknown>, Promise<unknown>>()
 
   let core: Promise<typeof import('./internal/Core.js')> | undefined
   /** Loads `Core` on demand, so startup keeps authorize, refresh, and account flows out of the initial chunk. */
@@ -2743,10 +2746,8 @@ export function create<
       status: session.status,
       stored: session.stored,
       successor: session.successor,
-      unauthorized: (error) =>
-        typeof error === 'object' &&
-        error !== null &&
-        unauthorizedErrors.has(error),
+      unauthorized: (call) =>
+        unauthorizedCalls.has(sharedCalls.get(call) ?? call),
       unmark: session.unmark,
       unread: session.unread,
     },
@@ -4465,8 +4466,8 @@ export function create<
           })
         const read = (
           reauthorize: Core.getSession.Parameters['reauthorize'],
-        ): Promise<Session.Any | undefined> =>
-          session.read(async () => {
+        ): Promise<Session.Any | undefined> => {
+          const call = session.read(async () => {
             const runRestore = async (end: () => void) => {
               // A restore, such as a redirect's callback, completes on the selected chain, so the
               // stored selection loads first. A failed read runs no hook, so a later read restores.
@@ -4605,8 +4606,7 @@ export function create<
                 ? () => session.delegate(reauthorize)
                 : () =>
                     authorizeWith(false)().catch((error: unknown) => {
-                      if (typeof error === 'object' && error)
-                        unauthorizedErrors.add(error)
+                      unauthorizedCalls.add(call)
                       throw error
                     })
 
@@ -4668,6 +4668,8 @@ export function create<
               return await fn()
             })
           })
+          return call
+        }
         // Only calls with `reauthorize: true` share, since another call's own parameters or
         // function decide its authorization. An instance without a session, such as a backend's,
         // serves many users, so each of its calls authorizes on its own.
@@ -4675,17 +4677,23 @@ export function create<
           return read(parameters.reauthorize)
         // A sign-in or a sign-out can complete while the shared call runs, so its result can be
         // stale. A joining call then reads the current session, without a second authorization.
-        if (restoring)
-          return restoring.then(
+        if (restoring) {
+          const joined = restoring.then(
             () => read(undefined),
             (error: unknown) => {
               if (error instanceof SupersededError) return read(undefined)
               throw error
             },
           )
-        return (restoring = read(true).finally(() => {
+          sharedCalls.set(joined, sharedCalls.get(restoring) ?? restoring)
+          return joined
+        }
+        const call = read(true)
+        restoring = call.finally(() => {
           restoring = undefined
-        }))
+        })
+        sharedCalls.set(restoring, call)
+        return restoring
       },
       refresh,
       status: {
