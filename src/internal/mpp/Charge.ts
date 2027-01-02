@@ -2,11 +2,13 @@
  * The `push` payment of a charge that no access key of the payer signs. Tempo ID's payment page
  * sends the charge's transfer from the Tempo Account, once the user approves it, and the credential
  * names the transaction's hash, which the endpoint reads from the chain.
+ *
+ * The module encodes the memo and the source itself, since `mppx/tempo` also exports mppx's server.
+ * Metro keeps each module that an import reaches, and fails on the server's Node built-ins.
  * @module
  */
 import { type Challenge, Credential } from 'mppx'
-import { Attribution, Proof } from 'mppx/tempo'
-import { Address, type Hex } from 'ox'
+import { Address, Bytes, Hash, Hex } from 'ox'
 import { TempoAddress } from 'ox/tempo'
 
 /** A transfer that pays a charge: the amount in the token's base units, to the recipient. */
@@ -38,7 +40,7 @@ export function credential(
   return Credential.serialize({
     challenge,
     payload: { hash, type: 'hash' },
-    source: Proof.proofSource({ address: account, chainId }),
+    source: `did:pkh:eip155:${chainId}:${account}`,
   })
 }
 
@@ -101,11 +103,7 @@ export function transfer(
 
   return {
     amount: value,
-    memo: Attribution.encode({
-      challengeId: challenge.id,
-      ...(clientId !== undefined ? { clientId } : {}),
-      serverId: challenge.realm,
-    }),
+    memo: memo(challenge, { clientId }),
     to,
     token,
   }
@@ -134,6 +132,36 @@ type Request = {
       }
     | undefined
   recipient?: unknown
+}
+
+/**
+ * Returns the memo of 32 bytes that mppx's own charge sends, in which an endpoint finds its
+ * challenge:
+ *
+ * | Bytes | Content                                              |
+ * | ----- | ---------------------------------------------------- |
+ * | 4     | The hash of `mpp`                                    |
+ * | 1     | The version, 1                                       |
+ * | 10    | The hash of the challenge's realm                    |
+ * | 10    | The hash of `options.clientId`, or zeros without one |
+ * | 7     | The hash of the challenge's ID                       |
+ *
+ * Each hash is the start of the Keccak-256 hash of the text in UTF-8.
+ */
+function memo(
+  challenge: Challenge.Challenge,
+  options: Pick<transfer.Options, 'clientId'>,
+) {
+  const { clientId } = options
+  const hash = (text: string, size: number) =>
+    Hex.slice(Hash.keccak256(Bytes.fromString(text), { as: 'Hex' }), 0, size)
+  return Hex.concat(
+    hash('mpp', 4),
+    '0x01',
+    hash(challenge.realm, 10),
+    clientId ? hash(clientId, 10) : Hex.padLeft('0x', 10),
+    hash(challenge.id, 7),
+  )
 }
 
 /** Returns the address of `value`, in either address format, or `undefined` for any other value. */
