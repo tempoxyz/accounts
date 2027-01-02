@@ -348,7 +348,7 @@ A page without a Tempo ID session calls `redirect.login` with no request, and le
 
 ### Check the expiry in an open page
 
-The hook empties an expired session only when it reads the store, so a page that stays open can hold a session whose access key expired. <SourceLink name="expired" path="src/Session.ts">`Session.expired`</SourceLink> reports it.
+The status changes to `signedOut` once the access key expires, also in a page that stays open. A device that sleeps pauses the page, which then shows the change up to a minute after the wake. <SourceLink name="expired" path="src/Session.ts">`Session.expired`</SourceLink> reports the expiry at once.
 
 :::code-group
 

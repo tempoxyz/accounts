@@ -5388,8 +5388,9 @@ function laterByBoth(session: Session.Any, options: { other: Session.Any }) {
  * dropped instance alive, such as a server's instance for each request. In a runtime without
  * `WeakRef`, such as JavaScriptCore on Android or an older Cloudflare Worker, the platform's timer
  * holds it directly until the timer fires or is cleared. A delay above a timer's limit, about 24.8
- * days, waits in steps, and an infinite one schedules nothing. A Node process, such as a CLI's,
- * exits with a timer pending.
+ * days, waits in steps, and an infinite one schedules nothing. A device that sleeps pauses a page's
+ * timers, so a page waits in steps of at most a minute, and the callback runs at most a minute after
+ * the wake. A Node process, such as a CLI's, exits with a timer pending.
  */
 const clock = {
   clearTimeout(timer: clock.Timer | undefined) {
@@ -5409,8 +5410,9 @@ const clock = {
       if (left <= 0) return target.callback()
       wait(target, left)
     }
+    const limit = typeof document === 'undefined' ? 2 ** 31 - 1 : 60_000
     const wait = (target: clock.Timer, left: number) => {
-      target.handle = setTimeout(step, Math.min(left, 2 ** 31 - 1))
+      target.handle = setTimeout(step, Math.min(left, limit))
       ;(target.handle as { unref?: () => void }).unref?.()
     }
     wait(timer, delay)

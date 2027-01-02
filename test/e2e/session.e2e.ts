@@ -304,6 +304,28 @@ test.describe('session', () => {
     })
   })
 
+  test('shows `signedOut` within a minute of the device’s wake, after the access key expired during its sleep', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await page.clock.install()
+    await page.goto(url)
+    await enter(page, { code, email })
+
+    await test.step('signs the page out after a day asleep', async () => {
+      // A device that sleeps pauses the timers of its pages, and its clock moves on.
+      await page.clock.setSystemTime(Date.now() + 86_400_000)
+      await page.clock.runFor(60_000)
+
+      await expect(page.locator('#history')).toHaveText(
+        'pending signedOut signedIn signedOut',
+      )
+      await capture('expired')
+    })
+  })
+
   test('expires the session hint at a sign-out after the access key expires in an open page', async ({
     capture,
     code,
