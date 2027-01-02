@@ -936,6 +936,120 @@ describe('email', () => {
     }
   })
 
+  test("signIn that starts after another instance's signOut without `everywhere` follows it, also while a refresh delays the message of that signOut", async () => {
+    const refreshed = Promise.withResolvers<void>()
+    const verified = Promise.withResolvers<void>()
+    const requests: string[] = []
+    const claims = { email: 'next@example.com', sub: 'user_2' }
+    const server = Http.createServer((request, response) => {
+      requests.push(request.url!)
+      request.resume()
+      response.setHeader('content-type', 'application/json')
+      const tokens = (name: string) => ({
+        access_token: `${name}-access-token`,
+        expires_in: 3600,
+        refresh_token: `${name}-refresh-token`,
+      })
+      if (request.url === '/oauth2/token')
+        return void refreshed.promise.then(() =>
+          response.end(
+            JSON.stringify({ ...tokens('refreshed'), token_type: 'Bearer' }),
+          ),
+        )
+      if (request.url !== '/v1/auth/code/verify') return response.end('{}')
+      const payload = {
+        ...claims,
+        aud: 'tempo-example-web',
+        exp: Math.floor(Date.now() / 1000) + 600,
+        iss: url,
+      }
+      void verified.promise.then(() =>
+        response.end(
+          JSON.stringify({
+            result: {
+              authorization: {
+                tokens: {
+                  ...tokens('next'),
+                  id_token: `e30.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.c2ln`,
+                },
+                type: 'tokens',
+              },
+              type: 'authorization',
+            },
+            user: { id: claims.sub },
+          }),
+        ),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    const store = Store.memory()
+    await store.setItem(
+      `tempo-id:session:${JSON.stringify([url, 'tempo-example-web', 42431])}`,
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const create = () =>
+      Accounts.create({
+        account: false,
+        chain: 42431,
+        clientId: 'tempo-example-web',
+        plugins: [email()],
+        store,
+        url,
+      })
+    const [first, second] = [create(), create()]
+    await Promise.all([first.session.get(), second.session.get()])
+
+    try {
+      // The refresh holds the lock, so the first instance takes in the sign-out only after it.
+      const refreshing = first.session.refresh()
+      await expect.poll(() => requests).toContain('/oauth2/token')
+      const signingOut = second.signOut()
+      await expect
+        .poll(() => second.session.status.get().status)
+        .toBe('signedOut')
+      // The sign-in starts in a later millisecond than the sign-out's message.
+      const at = Date.now()
+      await expect.poll(() => Date.now()).toBeGreaterThan(at + 1)
+      const signingIn = first.email
+        .signIn({ code: '123456', email: claims.email })
+        .then(
+          (session) => session.user.id,
+          (error: Error) => error.name,
+        )
+      await expect.poll(() => requests).toContain('/v1/auth/code/verify')
+      refreshed.resolve()
+      await Promise.all([refreshing, signingOut])
+      await expect
+        .poll(() => first.session.status.get().status)
+        .toBe('signedOut')
+      verified.resolve()
+
+      expect(await signingIn).toMatchInlineSnapshot(`"user_2"`)
+      // The second instance takes in the sign-in from its message.
+      await expect
+        .poll(() =>
+          [first, second].map(
+            (accounts) => accounts.session.status.get().session?.user.id,
+          ),
+        )
+        .toEqual(['user_2', 'user_2'])
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
   test('signIn that starts while a signOut with `everywhere` runs sends no code', async () => {
     const { accounts, close, requests, signIn } = await switching()
     try {

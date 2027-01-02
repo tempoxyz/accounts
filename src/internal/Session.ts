@@ -662,9 +662,10 @@ export function create(options: create.Options): create.ReturnType {
   let obtainedLogouts = 0
   // The count of the ends of other tabs' logouts when the instance's session last changed.
   let obtainedEnded = 0
-  // The ends of other tabs' logouts that signed the instance out: when each logout started, and the
-  // count of sign-outs with it. A sign-in that started after such a logout follows it, so that
-  // sign-out overtakes no such sign-in.
+  // The sign-outs of other contexts that signed the instance out, such as another tab's: when each
+  // logout started, or when a sign-out without `everywhere` had emptied the store, and the count of
+  // sign-outs with it. The instance can take one in later, such as after a refresh that holds the
+  // lock. A sign-in that started after that time follows it, so that sign-out overtakes no such sign-in.
   const remoteEnds: { at: number; signOuts: number }[] = []
   // The replaced sessions whose revocation has not finished. Each entry holds the refresh tokens of
   // the session's user since then, so a disconnection of any of them marks the entry.
@@ -1404,7 +1405,9 @@ export function create(options: create.Options): create.ReturnType {
       // An empty read alone cannot distinguish a sign-out from a stale replica.
       if (local && options.cleanup)
         revokeErased(current, { obtained: logouts, since })
-      if (options.logout && options.at !== undefined)
+      // The logout of a sign-out with `everywhere` follows its message, and can end the Tempo ID session
+      // of a sign-in that started after it, so only its end counts here.
+      if (!options.everywhere && options.at !== undefined)
         remoteEnds.push({ at: options.at, signOuts: context().signOuts })
       // A local store still holds the session that the logout revoked, so the write empties it, and
       // no later read of the store sets it again.
@@ -7966,7 +7969,8 @@ export namespace machines {
    * - A restore yields to a sign-in. It reads the Tempo ID session that a sign-out ends, so it also
    *   yields when a sign-out ran as it started, or runs now.
    * - Every change yields to a sign-out, with two exceptions, which the sign-in follows. A sign-in
-   *   follows the end of another tab's logout that started before it. A change with
+   *   follows the end of another tab's logout that started before it, and another context's sign-out
+   *   without `everywhere` that emptied the store before it. A change with
    *   `followsSignOut` follows the runs without a logout here that ran as it started, until a
    *   sign-out joins them or starts here, or a message of another context arrives while they run.
    */
@@ -8004,8 +8008,9 @@ export namespace machines {
       /** The instance's context now. */
       current: session.Context
       /**
-       * The number of sign-outs since the change started that ended another tab's logout, which
-       * started before the change. A sign-in follows such a logout, so those overtake no sign-in.
+       * The number of sign-outs that the instance took in since the change started, and that came
+       * before the change: another tab's logout that started before it, or another context's sign-out
+       * without `everywhere` that emptied the store before it. Those overtake no sign-in.
        */
       excused: number
       /** Whether the change follows this instance's sign-outs, as {@link ChangeOptions} describes. */

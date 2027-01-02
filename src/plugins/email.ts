@@ -367,8 +367,10 @@ export function email(options: email.Options = {}) {
          *   otherwise. The code stays valid.
          * @throws {Accounts.SupersededError} When another sign-in, or a sign-out that started
          *   after this sign-in, completed while this sign-in was pending. A sign-in that starts
-         *   during a sign-out without `everywhere` of the instance follows it. One that starts before a
-         *   sign-out with `everywhere` empties the session sends no request, so the code stays valid.
+         *   during a sign-out without `everywhere` of the instance follows it, as does
+         *   one that starts after such a sign-out of another instance on the `store`, or of another tab.
+         *   One that starts before a sign-out with `everywhere` empties the session sends no request, so
+         *   the code stays valid.
          *   A superseded call shows no further passkey prompt, and creates no passkey. If it sent no
          *   request with the code, the code stays valid, and the call sends no logout.
          * @throws {Error} Without client authentication, with the store's error, when the store's
