@@ -402,6 +402,24 @@ describe('viem', () => {
     `)
   })
 
+  test("writes no mark of a registered access key that an instance read from the shared store, such as a Worker request's after the wait for another request's transaction", async () => {
+    const writes: string[] = []
+
+    const log = await contended({ nonceKey: 'expiring', writes })
+
+    expect(log.filter((entry) => entry.startsWith('b:fill')))
+      .toMatchInlineSnapshot(`
+        [
+          "b:fill:none",
+        ]
+      `)
+    expect(writes).toMatchInlineSnapshot(`
+      [
+        "a",
+      ]
+    `)
+  })
+
   test('leaves the fill of a nonce key that two instances share to the node, across two instances on one shared store, after the same wait', async () => {
     const log = await contended({ nonceKey: 1n })
 
@@ -9718,19 +9736,36 @@ async function contended(options: {
   /** Whether the first read of the registration's mark by `b` rejects. Defaults to `false`. */
   failsFirstRead?: boolean | undefined
   nonceKey: 'expiring' | bigint
+  /**
+   * Receives the instance of each write of the registration's mark. The instances then hear no
+   * message of each other, as on a Durable Object's store over RPC.
+   */
+  writes?: string[] | undefined
 }) {
-  const { failsFirstRead = false, nonceKey } = options
+  const { failsFirstRead = false, nonceKey, writes } = options
   const request = { ...transaction, nonceKey }
   const owner = Secp256k1.randomPrivateKey()
   const store = Store.memory()
   const log: string[] = []
   const landed = Promise.withResolvers<void>()
+  /** Returns the store of the instance `name`, which adds its writes of the mark to `writes`. */
+  const recorded = (name: string) => {
+    if (!writes) return store
+    const { connect: _, ...rest } = store
+    return Store.from({
+      ...rest,
+      async setItem(key, value, options) {
+        if (key.startsWith('tempo-id:registered:')) writes.push(name)
+        await store.setItem(key, value, options)
+      },
+    })
+  }
   const a = sharedInstance({
     landed: landed.promise,
     log,
     name: 'a',
     owner,
-    store,
+    store: recorded('a'),
   })
   await a.dialog.signIn()
   let fails = failsFirstRead
@@ -9739,7 +9774,7 @@ async function contended(options: {
     name: 'b',
     owner,
     store: Store.from({
-      ...store,
+      ...recorded('b'),
       async getItem(key) {
         if (fails && key.startsWith('tempo-id:registered:')) {
           fails = false

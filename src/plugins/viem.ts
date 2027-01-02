@@ -490,6 +490,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       // them without the node. An older mark of the store can be stale, such as after a reset of a
       // local chain, so the node decides a fill that carries an authorization that only it covers.
       const registeredHere = new Set<string>()
+      // The registrations whose mark the instance read from the store. A transaction that finds the
+      // access key registered writes no mark that the store holds already, such as in each of a
+      // Worker's requests that waited for the first one.
+      const stored = new Set<string>()
       // The function that posts each registration that the instance follows to the other instances
       // on the store, by registration. It holds the instance's listener, which the store holds weakly.
       const posts = new Map<string, (message: unknown) => void>()
@@ -1033,6 +1037,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           } catch {}
         remember(name, limits)
         trust(name)
+        // Only a page changes limits in another tab, which the write below reads.
+        if (!page && !registration.limits && stored.has(name)) return
         // The write only saves a request of a later instance, and a remote store such as Redis
         // takes a round trip, so nothing awaits it, and a failed write changes nothing else.
         write(name, async () => {
@@ -1123,6 +1129,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         absent.delete(name)
         registrations.delete(name)
         registeredHere.delete(name)
+        stored.delete(name)
         // The next fill attaches the authorization whether the deletion lands or not.
         write(name, async () => store()?.removeItem(name))
       }
@@ -1174,6 +1181,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               // The default IndexedDB store keeps entries past their `expiresAt`, so a read prunes them.
               const { expiresAt, limits } = held as Partial<Registration>
               if (expiresAt && expiresAt <= Date.now()) return forget(name)
+              if (stored.size >= registeredLimit)
+                stored.delete(stored.values().next().value!)
+              stored.add(name)
               // A change during the read set newer limits than the store held.
               remember(name, joinLimits([registrations.get(name), limits]))
             },
