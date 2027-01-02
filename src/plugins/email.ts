@@ -370,7 +370,9 @@ export function email(options: email.Options = {}) {
          *   during a sign-out without `everywhere` of the instance follows it. One that starts before a
          *   sign-out with `everywhere` empties the session sends no request, so the code stays valid.
          *   A superseded call shows no further passkey prompt, and creates no passkey. If it sent no
-         *   request with the code, the code stays valid, and the call sends no logout.
+         *   request with the code, the code stays valid, and the call sends no logout. If the code
+         *   verified, the call revokes the refresh token that it received, also after a later sign-in,
+         *   unless a logout since the start of the call can have ended it.
          * @throws {Error} Without client authentication, with the store's error, when the store's
          *   read fails. The call throws before any request, since the session's save would fail
          *   too, so the code stays valid. A stored chain selection that throws
