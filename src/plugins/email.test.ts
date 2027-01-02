@@ -1235,6 +1235,37 @@ describe('email', () => {
     expect(requests).toMatchInlineSnapshot(`[]`)
   })
 
+  test("signIn with client authentication on an instance with a store rejects with the store's error before any request when the store's read fails, so the code stays valid", async () => {
+    const memory = Store.memory()
+    const store = Store.from({
+      getItem: () => Promise.reject(new Error('Storage unavailable.')),
+      removeItem: (key) => memory.removeItem(key),
+      setItem: (key, value) => memory.setItem(key, value),
+    })
+    const requests: string[] = []
+    // Records each request, which then fails with a network error.
+    const record = (async (input, init) => {
+      requests.push(new URL(String(input)).pathname)
+      return fetch(input, init)
+    }) satisfies typeof fetch
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      clientSecret: 'client-secret',
+      fetch: record,
+      plugins: [email()],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+
+    const error = await accounts.email
+      .signIn({ code: '123456', email: 'user@example.com' })
+      .catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(`[Error: Storage unavailable.]`)
+    expect(requests).toMatchInlineSnapshot(`[]`)
+  })
+
   test('signIn sends its request on the stored chain when a chain listener throws at the load of the stored selection', async () => {
     const store = Store.memory()
     await store.setItem(
