@@ -61,8 +61,9 @@ const heldFor = 10_000
  * progress restores
  * loads none, nor does one whose expired session that authorization renews, such as at the mount
  * of `react`, since the renewal shows no sign-in. With `backend`, the page reads `GET {backend}/auth/session` once, and loads the frame
- * only if the backend holds no session for its cookie, or the read fails. The plugin sees no end of
- * a backend's session, so a sign-in after a sign-out without a reload loads the frame at the click. A
+ * only if the backend holds no session for its cookie, or the read fails. After a sign-out without a
+ * reload, the next sign-in loads the frame at the click. With `backend`, `accounts.signOut` also ends the
+ * backend's session, at `POST {backend}/auth/logout`. A
  * browser without IntersectionObserver v2 loads it on every page, since it frames the sign-in and
  * the approval pages, such as the payment's, only for an app that the loaded frame reports as
  * trusted. With `preload: false` or `mode: 'popup'`, no
@@ -1158,12 +1159,17 @@ export function create<const options extends dialog.Options = {}>(
       // A sign-out that rejects, such as for a revocation without an answer, runs no `afterSignOut`,
       // but it overtakes the sign-ins too. The wait runs beside the sign-out, so the hooks of later
       // plugins start at once. It never rejects, since `ended` never rejects.
-      beforeSignOut(context) {
+      async beforeSignOut(context) {
         void (async () => {
           await Promise.resolve()
           await context.session.ended()
           abort(context)
         })()
+        // With `backend`, the instance holds no session, so only the backend's route signs the user out.
+        // A server that renders the page has no cookie to end.
+        if (backend === undefined || typeof document === 'undefined') return
+        preloading.get(context.config)?.send({ type: 'signOut.start' })
+        await endPageSession(configOf(context), { backend })
       },
     },
     id: 'dialog',
@@ -1194,6 +1200,10 @@ export declare namespace dialog {
      * `true` names the default, `/api`. The backend then builds each request, redeems its code, and
      * sets the session cookie, so the page holds no token. `signIn` returns the session that the
      * page reads, and sets no session of the instance. Absent, the page holds the session.
+     *
+     * `accounts.signOut` ends the backend's session with `POST {backend}/auth/logout`, which also deletes
+     * its cookie. It rejects with `Accounts.RequestError` if the route fails, with the route's HTTP
+     * status, or with `server_error` and status 0 without a response within 25 seconds.
      *
      * Each sign-in runs through the backend:
      *
@@ -1539,6 +1549,31 @@ export declare namespace dialog {
 }
 
 /**
+ * Ends the backend's session of the page's cookie at `POST /auth/logout`, which also ends each
+ * sign-in in progress. The request outlives the page's unload, such as at a reload after the click.
+ * @throws {Accounts.RequestError} For a failed route, such as a 503 `temporarily_unavailable`, or with
+ *   `server_error` and status 0 without a response.
+ */
+async function endPageSession(
+  config: Plugin.Context['config'],
+  options: { backend: string | true },
+) {
+  const { fetch } = Api.answered(config, {
+    message:
+      'The sign-out received no response from the backend. Check the connection, and sign out again.',
+    timeout: 25_000,
+  })
+  const response = await fetch!(routeOf('/logout', options), {
+    credentials: 'same-origin',
+    keepalive: true,
+    method: 'POST',
+    redirect: 'manual',
+  })
+  // The route answers 204, so only a refusal has a body to read.
+  if (!response.ok) await Api.json(response)
+}
+
+/**
  * Returns the session that the backend's `GET /auth/session` returns for the page's cookie, or
  * `null`.
  * @throws {Accounts.RequestError} For a failed read, such as a 503 `temporarily_unavailable`.
@@ -1548,13 +1583,10 @@ async function pageSession(
   config: Plugin.Context['config'],
   options: { backend: string | true; signal?: AbortSignal | undefined },
 ): Promise<PageSession | null> {
-  const basePath = (
-    options.backend === true ? Handler.basePath : options.backend
-  ).replace(/\/+$/, '')
-  const response = await (config.fetch ?? fetch)(
-    new URL(`${basePath}${Handler.authPath}/session`, window.location.origin),
-    { credentials: 'same-origin', signal: options.signal ?? null },
-  ).catch((error: unknown) => {
+  const response = await (config.fetch ?? fetch)(routeOf('/session', options), {
+    credentials: 'same-origin',
+    signal: options.signal ?? null,
+  }).catch((error: unknown) => {
     if (error instanceof DOMException && error.name === 'AbortError')
       throw error
     throw new Accounts.RequestError({
@@ -1583,6 +1615,17 @@ async function pageSession(
       'The session route returned a session without its method or account. Return the session of the session route of the backend.',
     status: response.status,
   })
+}
+
+/** Returns the URL of the sign-in route `path` of the backend, on the page's origin. */
+function routeOf(path: string, options: { backend: string | true }) {
+  const basePath = (
+    options.backend === true ? Handler.basePath : options.backend
+  ).replace(/\/+$/, '')
+  return new URL(
+    `${basePath}${Handler.authPath}${path}`,
+    window.location.origin,
+  )
 }
 
 /** Returns whether `value` holds the members of a `PageSession`. */
@@ -1633,7 +1676,8 @@ export namespace machines {
   /**
    * The preload of a page with `backend`. The page reads the backend's session, and loads the frame
    * only if the backend holds none, or the read fails. A response of the read deletes the cookie of
-   * an ended session, so a sign-in cancels the read, and a late response deletes no newer cookie.
+   * an ended session, so a sign-in cancels the read, and a late response deletes no newer cookie. A
+   * sign-out cancels the read too, and drops its result, since it ends the session that it read.
    *
    * The page loads no frame for a session. It holds the read's session, its `null`, or its error for
    * the first `session` call for 10 seconds, since a sign-out or a sign-in through the app's own
@@ -1643,11 +1687,11 @@ export namespace machines {
    * | ----------- | -------------------------------------------------------------------------- |
    * | `reading`   | The read of the backend's session runs.                                    |
    * | `signedIn`  | The backend holds a session, which the page holds. The page loads no frame. |
-   * | `released`  | A `session` call took the session, its time ran out, or a sign-in started. |
+   * | `released`  | A `session` call took the session, its time ran out, or a sign-in or a sign-out started. |
    * | `signedOut` | The backend holds no session, which the page holds. The frame loads.        |
    * | `failed`    | The read failed, and the page holds its error. The frame loads.            |
    * | `loaded`    | The page released `signedOut` or `failed`. The frame loaded.                |
-   * | `cancelled` | A sign-in started during the read, and loads its own frame.                |
+   * | `cancelled` | A sign-in or a sign-out started during the read. The next sign-in loads its own frame. |
    */
   export const preload = setup({
     actions: {
@@ -1718,6 +1762,7 @@ export namespace machines {
         on: {
           'session.take': { actions: 'drop', target: 'loaded' },
           'signIn.start': { actions: 'drop', target: 'loaded' },
+          'signOut.start': { actions: 'drop', target: 'loaded' },
         },
         tags: ['held'],
       },
@@ -1730,12 +1775,15 @@ export namespace machines {
             { actions: ['hold', 'load'], target: 'signedOut' },
           ],
           id: 'read',
-          // The read rejects only at an abort, which a sign-in's transition starts.
+          // The read rejects only at an abort, which the transition of a sign-in or a sign-out starts.
           onError: { actions: 'load', target: 'loaded' },
           src: 'read',
         },
         // The transition stops the invoked read, which aborts its request.
-        on: { 'signIn.start': { target: 'cancelled' } },
+        on: {
+          'signIn.start': { target: 'cancelled' },
+          'signOut.start': { target: 'cancelled' },
+        },
       },
       released: { type: 'final' },
       signedIn: {
@@ -1743,6 +1791,7 @@ export namespace machines {
         on: {
           'session.take': { actions: 'drop', target: 'released' },
           'signIn.start': { actions: 'drop', target: 'released' },
+          'signOut.start': { actions: 'drop', target: 'released' },
         },
         tags: ['held'],
       },
@@ -1752,6 +1801,7 @@ export namespace machines {
         on: {
           'session.take': { actions: 'drop', target: 'loaded' },
           'signIn.start': { actions: 'drop', target: 'loaded' },
+          'signOut.start': { actions: 'drop', target: 'loaded' },
         },
         tags: ['held'],
       },
@@ -2027,6 +2077,10 @@ export namespace machines {
       | {
           /** A sign-in through the backend started. */
           type: 'signIn.start'
+        }
+      | {
+          /** A sign-out started, which ends the backend's session. */
+          type: 'signOut.start'
         }
 
     /** The running machine. */

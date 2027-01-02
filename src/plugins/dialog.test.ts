@@ -1,10 +1,13 @@
 /**
  * Runs the dialog plugin's machines of a page with `backend` on their own, with no frame: the
  * preload, its outcomes, its held result, and a sign-in that cancels it, the read of a `session`
- * call, and the machine of the instance's sign-ins and reads. Without `backend`, `dialog.session`
+ * call, and the machine of the instance's sign-ins and reads. A sign-out ends the session of a real
+ * `backend` instance. Without `backend`, `dialog.session`
  * renews a stored session whose access key expired, against a `fetch` that answers as Tempo ID.
  * @module
  */
+import * as ChildProcess from 'node:child_process'
+import * as Esbuild from 'esbuild'
 import { Base64 } from 'ox'
 import { createActor, fromPromise, waitFor } from 'xstate'
 import { getShortestPaths } from 'xstate/graph'
@@ -289,6 +292,197 @@ describe('dialog.session', () => {
   }
 })
 
+describe('signOut', () => {
+  /**
+   * Runs `script` in a process of its own, as a page of an app whose server holds the session of the
+   * page's cookie, and returns what it returns. `server` is the instance of the server, `page` the
+   * one of the page, and `requests` the page's requests. `respond` answers `POST /api/auth/logout`
+   * in place of the server.
+   */
+  async function run(options: {
+    respond?: string | undefined
+    script: string
+  }) {
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: `
+          import * as Accounts from '../Accounts.ts'
+          import * as Session from '../Session.ts'
+          import * as Store from '../Store.ts'
+          import { backend } from './backend.ts'
+          import { dialog } from './dialog.ts'
+
+          const origin = 'https://app.example'
+          globalThis.document = { cookie: '' }
+          globalThis.isSecureContext = true
+          globalThis.location = new URL(origin)
+          globalThis.window = globalThis
+          globalThis.IntersectionObserverEntry = class {
+            isVisible() {}
+          }
+          const server = Accounts.create({
+            clientId: origin,
+            plugins: [backend({ store: Store.memory() })],
+            url: 'http://127.0.0.1:9',
+          })
+          const { id } = await server.backend.save({
+            session: Session.from({
+              accessToken: 'access-token',
+              expiresAt: Date.now() + 3_600_000,
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          })
+          const jar = new Map([['__Host-tempo-id.sid', id]])
+          const requests = []
+          const respond = ${options.respond ?? 'undefined'}
+          // The browser's part of a request to the page's own origin: its \`Origin\` and its cookies.
+          async function fetch(input, init = {}) {
+            const { pathname } = new URL(String(input))
+            const method = init.method ?? 'GET'
+            requests.push(method + ' ' + pathname)
+            if (respond && pathname === '/api/auth/logout') return respond()
+            const response = await server.handler.fetch(
+              new Request(input, {
+                headers: {
+                  cookie: [...jar].map((pair) => pair.join('=')).join('; '),
+                  origin,
+                },
+                method,
+              }),
+            )
+            for (const cookie of response.headers.getSetCookie()) {
+              const [, name, value] = /^([^=]+)=([^;]*)/.exec(cookie)
+              if (value) jar.set(name, value)
+              else jar.delete(name)
+            }
+            return response
+          }
+          const page = Accounts.create({
+            clientId: origin,
+            fetch,
+            plugins: [dialog({ backend: true })],
+            store: Store.memory(),
+            url: 'https://id.example',
+          })
+          const result = await (async () => {${options.script}})()
+          console.log(JSON.stringify(result))
+          process.exit(0)
+        `,
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text, timeout: 15_000 },
+    )
+    if (result.status !== 0) throw new Error(result.stderr)
+    return JSON.parse(result.stdout) as unknown
+  }
+
+  test('ends the session of the backend, which its session route returns no more', async () => {
+    const result = await run({
+      script: `
+        const before = await page.dialog.session()
+        await page.signOut()
+        const after = await page.dialog.session()
+        const stored = await server.backend.get({ id })
+        return { after, before, requests, stored: stored?.user.email ?? null }
+      `,
+    })
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "after": null,
+        "before": {
+          "account": null,
+          "method": "tempo-id",
+          "user": {
+            "email": "user@example.com",
+            "id": "user_1",
+          },
+        },
+        "requests": [
+          "GET /api/auth/session",
+          "POST /api/auth/logout",
+          "GET /api/auth/session",
+        ],
+        "stored": null,
+      }
+    `)
+  })
+
+  test('drops the session that the preload holds, so the next read returns none', async () => {
+    const result = await run({
+      script: `
+        // The preload's read settles, and no call takes its result.
+        while (requests.length === 0) await new Promise(setImmediate)
+        await new Promise(setImmediate)
+        await page.signOut()
+        return { after: await page.dialog.session(), requests }
+      `,
+    })
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "after": null,
+        "requests": [
+          "GET /api/auth/session",
+          "POST /api/auth/logout",
+          "GET /api/auth/session",
+        ],
+      }
+    `)
+  })
+
+  test('rejects when the backend fails to end its session', async () => {
+    const result = await run({
+      respond:
+        "() => Response.json({ error: 'temporarily_unavailable' }, { status: 503 })",
+      script: `
+        return await page.signOut().then(
+          () => 'resolved',
+          ({ code, name, status }) => ({ code, name, status }),
+        )
+      `,
+    })
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "code": "temporarily_unavailable",
+        "name": "Accounts.RequestError",
+        "status": 503,
+      }
+    `)
+  })
+
+  test('rejects with status 0 when the backend does not answer', async () => {
+    const result = await run({
+      respond: "() => Promise.reject(new TypeError('Failed to fetch'))",
+      script: `
+        return await page.signOut().then(
+          () => 'resolved',
+          ({ code, name, status }) => ({ code, name, status }),
+        )
+      `,
+    })
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "code": "server_error",
+        "name": "Accounts.RequestError",
+        "status": 0,
+      }
+    `)
+  })
+})
+
 describe('machines.preload', () => {
   describe('machine', () => {
     const session = {
@@ -313,6 +507,10 @@ describe('machines.preload', () => {
         'signIn.start': (state) =>
           reading(state) || state.hasTag('held')
             ? [{ type: 'signIn.start' }]
+            : [],
+        'signOut.start': (state) =>
+          reading(state) || state.hasTag('held')
+            ? [{ type: 'signOut.start' }]
             : [],
         'xstate.after.heldFor': (state) =>
           state.hasTag('held')
@@ -576,28 +774,29 @@ describe('machines.preload', () => {
       `)
     })
 
-    test('stops the read at a sign-in, which aborts its request, and loads no frame', () => {
-      const loads: string[] = []
-      const signals: AbortSignal[] = []
-      const actor = createActor(
-        machines.preload.provide({
-          actions: { load: () => void loads.push('load') },
-          actors: {
-            read: fromPromise<machines.preload.Read>(({ signal }) => {
-              signals.push(signal)
-              return new Promise(() => {})
-            }),
-          },
-        }),
-      ).start()
+    for (const type of ['signIn.start', 'signOut.start'] as const)
+      test(`stops the read at ${type}, which aborts its request, and loads no frame`, () => {
+        const loads: string[] = []
+        const signals: AbortSignal[] = []
+        const actor = createActor(
+          machines.preload.provide({
+            actions: { load: () => void loads.push('load') },
+            actors: {
+              read: fromPromise<machines.preload.Read>(({ signal }) => {
+                signals.push(signal)
+                return new Promise(() => {})
+              }),
+            },
+          }),
+        ).start()
 
-      actor.send({ type: 'signIn.start' })
+        actor.send({ type })
 
-      expect([
-        actor.getSnapshot().value,
-        loads,
-        signals.map((signal) => signal.aborted),
-      ]).toMatchInlineSnapshot(`
+        expect([
+          actor.getSnapshot().value,
+          loads,
+          signals.map((signal) => signal.aborted),
+        ]).toMatchInlineSnapshot(`
         [
           "cancelled",
           [],
@@ -606,7 +805,7 @@ describe('machines.preload', () => {
           ],
         ]
       `)
-    })
+      })
   })
 })
 

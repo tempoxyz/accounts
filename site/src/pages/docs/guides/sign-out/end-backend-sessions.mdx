@@ -124,6 +124,42 @@ export const accounts = Accounts.create({
 
 Each use case ends a session with another route or member of the <SourceLink name="backend" path="src/plugins/backend.ts">`backend`</SourceLink> plugin, or sets one of its options.
 
+### Sign out of a dialog's page
+
+On a page whose <SourceLink name="dialog" path="src/plugins/dialog.ts">`dialog`</SourceLink> plugin sets <SourceLink name="dialog.backend" path="src/plugins/dialog.ts">`backend`</SourceLink>, <SourceLink name="signOut" path="src/Accounts.ts">`accounts.signOut`</SourceLink> posts to the logout route. It rejects if the route fails, so the page can offer a retry.
+
+:::code-group
+
+```tsx [SignOut.tsx]
+import { accounts } from './tempo.config.js'
+
+export function SignOut() {
+  return (
+    <button
+      onClick={async () => {
+        await accounts.signOut() // [!code hl]
+        location.reload()
+      }}
+      type="button"
+    >
+      Sign out
+    </button>
+  )
+}
+```
+
+```ts [tempo.config.ts]
+import { Accounts } from 'accounts'
+import { dialog } from 'accounts/plugins'
+
+export const accounts = Accounts.create({
+  // `true` names `/api`, the default path of the handler.
+  plugins: [dialog({ backend: true })],
+})
+```
+
+:::
+
 ### End a session in a route of the app
 
 A backend with its own sign-in routes calls <SourceLink name="backend.end" path="src/plugins/backend.ts">`backend.end`</SourceLink> with its cookie's session ID, and deletes the cookie. With <SourceLink name="end.revoke" path="src/internal/BackendSessions.ts">`revoke: false`</SourceLink>, it deletes a session that Tempo ID ended already, with no request.

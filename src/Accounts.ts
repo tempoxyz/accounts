@@ -1789,6 +1789,8 @@ export type Accounts<
      * at most 5 minutes, and the access key until its `expiry`, but the instance forgets both. A
      * sign-in over a session revoked the refresh token of the session that it replaced already.
      *
+     * With the `dialog` plugin's `backend`, the sign-out also ends the session that the backend holds.
+     *
      * With `everywhere`, a first-party app also ends the user's Tempo ID session with
      * `POST /v1/auth/logout`, which signs the user out of every app that relies on it. Tempo ID
      * accepts that request only from an enabled first-party app's origin, or from its own. The
@@ -1842,6 +1844,8 @@ export type Accounts<
      *   second revocation counts as a reuse. A logout still without a response after 10 seconds
      *   throws, so the sign-out settles. The session stays empty, and the next `signOut` revokes
      *   the refresh token. Sign out again.
+     * @throws {RequestError} With the `dialog` plugin's `backend`, when the backend's logout route
+     *   fails, as the option describes.
      *
      * @example
      * ```ts
