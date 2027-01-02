@@ -8,6 +8,8 @@ At a return from Tempo ID, the page requests the redirect actions beside the fir
 
 The redirect spec checks that cleanup removes an unsolicited code without adding absent query parameters from the registered redirect URI.
 
+The redirect spec also fails the store's read at a return. The page removes the redeemed code from the URL, so a reload signs the user in and sends no second exchange.
+
 The session suite sends a `Blob` from an iframe with a DPoP proof. If the API refuses the access token, the app refreshes once and sends the same bytes with a new proof.
 
 The session suite also checks how long a page keeps each instance alive. It drops 20 instances on one memory store and asks Chromium to collect them. No session channel should keep a dropped instance alive.

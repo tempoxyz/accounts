@@ -1948,6 +1948,64 @@ test.describe('redirect', () => {
     })
   })
 
+  test('removes a redeemed code from the URL when the store fails its read at the return, and redeems it once', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    const requests: string[] = []
+    page.on('request', (request) => {
+      const { origin, pathname } = new URL(request.url())
+      if (origin === TempoId.url && pathname.startsWith('/oauth2/'))
+        requests.push(`${request.method()} ${pathname}`)
+    })
+    await page.goto(url)
+
+    await test.step('throws the error of the store at the return, and revokes the tokens of the code', async () => {
+      await Playwright.start(page, { name: 'Sign in' })
+      await page.waitForURL(`${TempoId.url}/**`)
+      // The store refuses the read of the redirect's state at the first return, and then recovers.
+      await page.addInitScript(() => {
+        if (!new URLSearchParams(location.search).has('code')) return
+        if (sessionStorage.getItem('tempo-id-test:read-failed')) return
+        sessionStorage.setItem('tempo-id-test:read-failed', '1')
+        const prototype = IDBObjectStore.prototype
+        prototype.get = new Proxy<IDBObjectStore['get']>(
+          Reflect.get(prototype, 'get'),
+          {
+            apply(get, store, args: [IDBValidKey]) {
+              if (String(args[0]).startsWith('tempo-id:redirect:'))
+                throw new DOMException('The read failed.', 'UnknownError')
+              return Reflect.apply(get, store, args)
+            },
+          },
+        )
+      })
+      await Playwright.signIn(page, { code, email })
+
+      expect(await Playwright.failure(page)).toMatchObject({
+        message: 'The read failed.',
+        name: 'UnknownError',
+      })
+      await expect
+        .poll(() => requests.filter((request) => request.startsWith('POST')))
+        .toEqual(['POST /oauth2/token', 'POST /oauth2/revoke'])
+      expect(page.url()).toBe(url)
+      await capture('failed read')
+    })
+
+    await test.step('signs in with the Tempo ID session at a reload, and sends no second exchange', async () => {
+      requests.length = 0
+      await page.reload()
+
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await expect(page.locator('#email')).toHaveText(email)
+      expect(requests).toEqual([])
+      await capture('signed in')
+    })
+  })
+
   test('returns the session of one redirect to each instance of the page on one store', async ({
     capture,
     code,
