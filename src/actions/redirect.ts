@@ -38,7 +38,8 @@ import type {
  * it sends the code exchange at once, from the tab's copy of the verifier, before IndexedDB returns
  * the rest of the redirect's state. It removes the redirect's state beside the code exchange, and a
  * failed removal rejects. It removes the callback parameters from the URL and keeps the app’s
- * `history.state`. A callback that denies the
+ * `history.state`. If the store fails its read after the tab sent the code, it also removes the
+ * parameters, revokes the code's refresh token, and throws the store's error. A callback that denies the
  * redirect, such as `error=access_denied`, throws a `RequestError` with that `code` and status 0.
  * For an unsolicited code at a redirect URI, also with a trailing slash, or with Tempo ID's `iss`,
  * cleanup keeps only the registered callback parameters present in the URL. Another page keeps its
@@ -171,8 +172,18 @@ export function complete(
         return found
       })
       .catch(async (error: unknown) => {
-        // The early exchange may have issued tokens that no session will hold.
-        await discard(auth, early)
+        try {
+          // The early exchange sent the code, so a reload of the callback's URL would send it again.
+          // Without an early exchange, the code stays, and a reload completes the redirect.
+          if (early && ticket)
+            clear(url, {
+              mine: true,
+              registered: new URL(ticket.redirectUri).searchParams,
+            })
+        } finally {
+          // The early exchange may have issued tokens that no session will hold.
+          await discard(auth, early)
+        }
         throw error
       })
     const legacy = entry !== undefined && outdated(auth, entry.value)
