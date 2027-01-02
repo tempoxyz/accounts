@@ -97,14 +97,18 @@ describe('transfer', () => {
     const offer = Challenge.from({ ...challenge(), realm: 'mpp.tést' })
 
     const transfer = Charge.transfer(offer, { chainId: 4217, clientId: 'app' })
+    const memo = Attribution.encode({
+      challengeId: offer.id,
+      clientId: 'app',
+      serverId: offer.realm,
+    })
 
-    expect(transfer?.memo).toBe(
-      Attribution.encode({
-        challengeId: offer.id,
-        clientId: 'app',
-        serverId: offer.realm,
-      }),
-    )
+    expect([transfer?.memo, memo]).toMatchInlineSnapshot(`
+      [
+        "0xef1ed71201f7e09df4e6933be8897ed6f028ca0e8edb4a8c971128fb265e760d",
+        "0xef1ed71201f7e09df4e6933be8897ed6f028ca0e8edb4a8c971128fb265e760d",
+      ]
+    `)
   })
 
   test('resolves a currency and a recipient in the Tempo format', () => {
