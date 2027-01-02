@@ -1348,6 +1348,55 @@ test.describe('useSession', () => {
     })
   })
 
+  test('checks the Tempo ID session once for a mount beside a restore of the page’s loader', async ({
+    capture,
+    page,
+  }) => {
+    const requests = record(page)
+    await page.goto(`${url}?loader=1&preload=0`)
+    // The mount's own check, if any, starts once the loader's restore ends.
+    await page.waitForLoadState('networkidle')
+
+    await expect(page.locator('#history')).toHaveText('pending signedOut')
+    expect(requests).toEqual(['GET /v1/auth/session'])
+    await capture('signed out')
+  })
+
+  test('stays signed out at a mount beside a restore of the page’s loader that receives no response, and checks again at a mount after the delay', async ({
+    capture,
+    errors,
+    page,
+  }) => {
+    const requests = record(page)
+    await page.route(`${TempoId.url}/v1/auth/session`, (route) => route.abort())
+    await page.clock.install()
+
+    await test.step('shows the sign-in, not the error boundary', async () => {
+      await page.goto(`${url}?loader=1&preload=0`)
+      await page.waitForLoadState('networkidle')
+
+      await expect(page.locator('#history')).toHaveText('pending signedOut')
+      await expect(page.locator('#failure')).toHaveCount(0)
+      expect(requests).toEqual(['GET /v1/auth/session'])
+      await capture('signed out')
+    })
+
+    await test.step('checks once more at a mount after the delay', async () => {
+      await page.clock.runFor(30_001)
+      await Playwright.run(page, {
+        name: 'Mount a reader without a session call',
+      })
+
+      await expect(page.locator('#history')).toHaveText(
+        'pending signedOut pending signedOut',
+      )
+      expect(requests).toEqual(['GET /v1/auth/session', 'GET /v1/auth/session'])
+      for (const error of errors.splice(0))
+        expect(error).toContain('net::ERR_FAILED')
+      await capture('checked again')
+    })
+  })
+
   test('retries the session check on a mount after HTTP 408', async ({
     capture,
     errors,

@@ -6,6 +6,8 @@
  * options:
  * `par=1` pushes each request, so the sign-in opens a popup, `par=0` sets `par: false`, whose plugin
  * holds a copy of the instance's configuration, and `preload=0` loads no frame before a sign-in.
+ * `loader=1` restores the session with `session.get({ reauthorize: true })` before the first render, as
+ * the loader of an app's router does.
  * `payment=preload`, or JSON options, preloads the payment of 150 OUSD right after
  * `Accounts.create`, as an app that preloads at its start does.
  * @module
@@ -51,6 +53,9 @@ export async function start() {
       ...App.plugins(),
     ],
   })
+  // The page shows the status of a failed restore, so the promise never rejects.
+  if (App.query.get('loader') === '1')
+    void accounts.session.get({ reauthorize: true }).catch(() => undefined)
   // The payment that "Preload the payment of 150 OUSD" preloaded, if any.
   let preloaded: { pay: () => ReturnType<typeof accounts.pay> } | undefined
   // An app that preloads at its start calls `pay.preload` before the stored session loads. The page

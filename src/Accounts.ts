@@ -1606,7 +1606,8 @@ export type Accounts<
        * followed the last sign-in, since the Tempo ID session stays, or the logout of one with
        * `everywhere` runs. A `signedOut` status then stays `signedOut` through the call. An
        * authorization that runs already returns its session first, so the call sends no second one.
-       * Overlapping calls with `reauthorize: true` share one call, so they send one authorization, and each returns its session. A call with an
+       * Overlapping calls with `reauthorize: true` share one call, so they send one authorization, and each returns its session.
+       * The first render of `useSession` shares it too, with the default `reauthorizeOnMount`. A call with an
        * object or a function runs its own authorization. `true` uses the instance's `accessKey`.
        * An object passes the parameters of `authorize`, and a function runs as the authorization.
        * The instance's own authorization runs no passkey prompt: it passes `passkey: 'skip'` unless
@@ -2334,6 +2335,10 @@ export function create<
   // The errors of sign-out revocations without an answer, so `connection.disconnect` tells them
   // from a failed erasure of the stored session, which can reject with the same class.
   const unanswered = new WeakSet<object>()
+  // The calls of `session.get` that rejected in the instance's own authorization, so a caller tells
+  // them from those that a `restore` hook or the store's first read rejected. The call identifies the
+  // failure, since an authorization can reject without an error object.
+  const unauthorizedCalls = new WeakSet<Promise<unknown>>()
 
   let core: Promise<typeof import('./internal/Core.js')> | undefined
   /** Loads `Core` on demand, so startup keeps authorize, refresh, and account flows out of the initial chunk. */
@@ -2739,6 +2744,7 @@ export function create<
       status: session.status,
       stored: session.stored,
       successor: session.successor,
+      unauthorized: (call) => unauthorizedCalls.has(call),
       unmark: session.unmark,
       unread: session.unread,
     },
@@ -4457,8 +4463,8 @@ export function create<
           })
         const read = (
           reauthorize: Core.getSession.Parameters['reauthorize'],
-        ): Promise<Session.Any | undefined> =>
-          session.read(async () => {
+        ): Promise<Session.Any | undefined> => {
+          const call = session.read(async () => {
             const runRestore = async (end: () => void) => {
               // A restore, such as a redirect's callback, completes on the selected chain, so the
               // stored selection loads first. A failed read runs no hook, so a later read restores.
@@ -4595,7 +4601,11 @@ export function create<
             const fn =
               typeof reauthorize === 'function'
                 ? () => session.delegate(reauthorize)
-                : authorizeWith(false)
+                : () =>
+                    authorizeWith(false)().catch((error: unknown) => {
+                      unauthorizedCalls.add(call)
+                      throw error
+                    })
 
             // A sign-out without `everywhere`, or one with it until its logout ends, stops the
             // authorization, in this instance or in another tab. A signed-out instance then holds no
@@ -4655,6 +4665,8 @@ export function create<
               return await fn()
             })
           })
+          return call
+        }
         // Only calls with `reauthorize: true` share, since another call's own parameters or
         // function decide its authorization. An instance without a session, such as a backend's,
         // serves many users, so each of its calls authorizes on its own.
@@ -4662,17 +4674,29 @@ export function create<
           return read(parameters.reauthorize)
         // A sign-in or a sign-out can complete while the shared call runs, so its result can be
         // stale. A joining call then reads the current session, without a second authorization.
-        if (restoring)
-          return restoring.then(
+        if (restoring) {
+          const shared = restoring
+          const joined: typeof shared = shared.then(
             () => read(undefined),
             (error: unknown) => {
               if (error instanceof SupersededError) return read(undefined)
+              if (unauthorizedCalls.has(shared)) unauthorizedCalls.add(joined)
               throw error
             },
           )
-        return (restoring = read(true).finally(() => {
-          restoring = undefined
-        }))
+          return joined
+        }
+        const call = read(true)
+        const shared: typeof call = call
+          .catch((error: unknown) => {
+            if (unauthorizedCalls.has(call)) unauthorizedCalls.add(shared)
+            throw error
+          })
+          .finally(() => {
+            restoring = undefined
+          })
+        restoring = shared
+        return shared
       },
       refresh,
       status: {
