@@ -3517,6 +3517,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * without that error, and for a refusal without an amount when the access key spent none of
        * its limits. It resolves without a screen once an earlier sign-in replaced the access key, and
        * the limit that the chain holds for the new access key holds the spend.
+       * The chain checks the limit before the balance, so outside a page, a single transfer above
+       * both requests one grant that raises the limit and asks for the deposit, or with a `lacking` of
+       * `reject`, rejects before any grant.
        * Outside a page, a deposit shares the sign-in, then waits for its own balance. It rejects with
        * `options.error` for a balance without an amount and token, and with `RetryAccountError` once
        * the session holds another user or account.
@@ -3526,6 +3529,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         options: {
           /** The Tempo Account that a deposit funds. */
           address: `0x${string}`
+          /**
+           * The balance of the failure's token, which an earlier pass of the same failure read. Absent
+           * before a read.
+           */
+          balance?: bigint | undefined
           chainId: number
           /** The error of the failure, which a rejection throws or names as its cause. */
           error: unknown
@@ -3536,6 +3544,12 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
            * deposit left. Defaults to `false`.
            */
           inclusive?: boolean | undefined
+          /**
+           * What a single transfer above both the limit and the balance does outside a page: `deposit`
+           * asks for the deposit in the grant that raises the limit, and `reject` rejects before any
+           * grant. Absent, the call reads no balance for a spent limit.
+           */
+          lacking?: 'deposit' | 'reject' | undefined
           /** The call's first argument, such as a transfer's `amount` and `token`. Absent for a payment. */
           parameters: unknown
           /**
@@ -3543,6 +3557,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
            * same failure. Absent before a read.
            */
           paying?: Promise<boolean> | undefined
+          /**
+           * The amount that the new access key's limit of its token adds to the old limit, from the
+           * spent limit of a transfer whose deposit shares the grant. Absent for any other failure.
+           */
+          raise?: Retry.Spend | undefined
           /** Whether the relay's fee payer pays the fees of the call's transactions. */
           relayed: boolean
           /** Whether the client renews an expired access key on a page. */
@@ -3585,7 +3604,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         const requested =
           named !== undefined && Retry.refused(error) === undefined
         // The amount that the new access key's limit of its token adds to the old limit.
-        let raise: Retry.Spend | undefined
+        let raise = options.raise
         const feeToken =
           preflight?.token ??
           Retry.feeToken(parameters, {
@@ -3771,6 +3790,43 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           }
           return result
         }
+        /** Resolves with the balance of `token` that the deposit's account holds. */
+        const read = async (token: `0x${string}`) => {
+          const balance = await Actions.token.getBalance(
+            createClient({ chain: chainOf(chainId), transport }),
+            // TIP-20 tokens hold 6 decimals, so the read sends no `decimals` call.
+            { account: address, decimals: 6, token },
+          )
+          return balance.amount
+        }
+        /** Returns whether the call is one direct TIP-20 transfer of `spend`, by its own argument. */
+        const single = (spend: Retry.Spend) => {
+          if (typeof parameters !== 'object' || parameters === null)
+            return false
+          const call = parameters as {
+            address?: unknown
+            amount?: unknown
+            calls?: unknown
+            data?: unknown
+            from?: unknown
+            functionName?: unknown
+            to?: unknown
+            token?: unknown
+          }
+          return (
+            call.address === undefined &&
+            call.calls === undefined &&
+            call.data === undefined &&
+            call.from === undefined &&
+            call.functionName === undefined &&
+            typeof call.amount === 'bigint' &&
+            call.amount === spend.amount &&
+            typeof call.to === 'string' &&
+            typeof call.token === 'string' &&
+            Address.validate(call.token, { strict: false }) &&
+            Address.isEqual(call.token, spend.token)
+          )
+        }
         // Sends again with the access key that another call's sign-in granted, if its limit holds
         // the call's spend, else signs in again from it.
         const again = async (): Promise<Retry.Held | undefined> => {
@@ -3885,13 +3941,68 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           // a message to this one, so the store can hold a new access key whose limit holds the
           // spend. The read precedes the screen, so the user approves no second access key. A failed
           // read keeps the instance's session.
-          if (!DefaultStore.messaged(config.store)) {
-            await Signal.abortable(
-              context.session.reload({ hooks: true }).catch(() => undefined),
+          const messaged = DefaultStore.messaged(config.store)
+          // The chain refuses the limit before it reads the balance, so the user would approve a higher
+          // limit for a transfer that the balance then refuses. Another call of a batch can raise the
+          // balance, so only a call that transfers the spend alone reads it, beside the store. A
+          // failed read asks for the limit alone.
+          const transferred = Retry.refused(undefined, { parameters })
+          const spend =
+            !page &&
+            options.lacking &&
+            named &&
+            (single(named) ||
+              (transferred?.amount === named.amount &&
+                Address.isEqual(transferred.token, named.token)))
+              ? named
+              : undefined
+          if (!messaged || spend) {
+            const [balance] = await Signal.abortable(
+              Promise.all([
+                spend && read(spend.token).catch(() => undefined),
+                messaged
+                  ? undefined
+                  : context.session
+                      .reload({ hooks: true })
+                      .catch(() => undefined),
+              ]),
               { signal },
             )
             if (!context.session.get()) throw new SignedOutError()
             if (replaced()) return await again()
+            // A call that joins the sign-in of another call checks its limit and its balance again
+            // once that sign-in ends.
+            const joined = fixes.get(`signIn:${chainId}`)
+            if (
+              spend &&
+              balance !== undefined &&
+              balance < spend.amount &&
+              (!joined || machines.settled(joined.getSnapshot()))
+            ) {
+              if (options.lacking === 'reject')
+                throw insufficient(spend, {
+                  balance,
+                  // The node's refusal names the limit, which Viem would read before the balance.
+                  cause: new RpcRequestError({
+                    body: { method: 'eth_fillTransaction' },
+                    error: {
+                      code: 3,
+                      data: lowBalance(spend, { balance }),
+                      message: 'execution reverted',
+                    },
+                    url: '',
+                  }),
+                })
+              return await fix_joined(
+                {
+                  amount: formatUnits(spend.amount - balance, 6),
+                  kind: 'balance',
+                  required: formatUnits(spend.amount, 6),
+                  token: spend.token,
+                },
+                { ...options, balance, paying, raise },
+              )
+            }
           }
         }
         // Outside a page, a deposit signs in, so it sends only from the user and account that
@@ -3901,15 +4012,6 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         if (failure.kind === 'balance' && !page) {
           if (failure.amount === undefined || !failure.token) throw error
           same()
-        }
-        /** Resolves with the balance of `token` that the deposit's account holds. */
-        const read = async (token: `0x${string}`) => {
-          const balance = await Actions.token.getBalance(
-            createClient({ chain: chainOf(chainId), transport }),
-            // TIP-20 tokens hold 6 decimals, so the read sends no `decimals` call.
-            { account: address, decimals: 6, token },
-          )
-          return balance.amount
         }
         // The balance that a deposit needs: the balance at the refusal plus the amount that it
         // lacks, and at least the `required` balance of the refusal. The node names `required`
@@ -3953,36 +4055,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             return false
           if (parameters === undefined) return true
           const needed = parseUnits(failure.required, 6)
-          if (
-            named &&
-            Address.isEqual(named.token, failure.token) &&
-            named.amount === needed
-          )
-            return true
-          if (typeof parameters !== 'object' || parameters === null)
-            return false
-          const call = parameters as {
-            address?: unknown
-            amount?: unknown
-            calls?: unknown
-            data?: unknown
-            from?: unknown
-            functionName?: unknown
-            to?: unknown
-            token?: unknown
-          }
           return (
-            call.address === undefined &&
-            call.calls === undefined &&
-            call.data === undefined &&
-            call.from === undefined &&
-            call.functionName === undefined &&
-            typeof call.amount === 'bigint' &&
-            call.amount === needed &&
-            typeof call.to === 'string' &&
-            typeof call.token === 'string' &&
-            Address.validate(call.token, { strict: false }) &&
-            Address.isEqual(call.token, failure.token)
+            (!!named &&
+              Address.isEqual(named.token, failure.token) &&
+              named.amount === needed) ||
+            single({ amount: needed, token: failure.token })
           )
         })()
         const needs =
@@ -3990,9 +4067,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           failure.amount !== undefined &&
           failure.token
             ? Promise.all([
-                fallback
-                  ? read(failure.token).catch(() => 0n)
-                  : read(failure.token),
+                options.balance ??
+                  (fallback
+                    ? read(failure.token).catch(() => 0n)
+                    : read(failure.token)),
                 allowance,
               ]).then(([balance, allowed]) => {
                 const total = balance + parseUnits(failure.amount!, 6) + allowed
@@ -4159,7 +4237,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           { ...failure, amount: formatUnits(lacking, 6) },
           {
             ...options,
+            balance: undefined,
             inclusive: true,
+            raise: undefined,
             state: page ? options.state : same(),
           },
         )
@@ -4527,6 +4607,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               chainId,
               error,
               feeToken: Retry.feeToken({ chain: extended.chain }),
+              lacking: retries.balance === false ? 'reject' : 'deposit',
               parameters,
               // A client's own `transport` sends past the relay route.
               relayed: !transport && !!relayOf(chainId),
@@ -5066,7 +5147,9 @@ export declare namespace viem {
      * Outside a page, only an instance with the `device` plugin, such as a CLI's, retries, and only
      * `balance` and `limit`. In place of a screen, the retry starts a device grant for a new access
      * key through `device.request`, and the plugin's `onCode` shows its code. Without `onCode`, the
-     * transaction rejects with its own error. Elsewhere, a client outside a page never retries. A
+     * transaction rejects with its own error. A single transfer above both the limit and the balance
+     * starts one grant for both, or rejects with the error of its balance before any grant if
+     * `balance` is off. Elsewhere, a client outside a page never retries. A
      * user who denies the code closes the retry. After a deposit grant, the transaction waits up to
      * 10 minutes for the deposit, and sends only if the session still holds the same user and Tempo
      * Account.
@@ -6310,6 +6393,41 @@ function holds(
 }
 
 /**
+ * Returns Viem's `TokenInsufficientBalanceError` for a transfer of `spend` above `options.balance`, as
+ * Viem reads it from the node's refusal.
+ */
+function insufficient(
+  spend: Retry.Spend,
+  options: {
+    /** The balance of the account, in the base units of the token. */
+    balance: bigint
+    /** The refusal of the transfer. */
+    cause: BaseError
+  },
+) {
+  const { balance, cause } = options
+  return new Actions.token.TokenInsufficientBalanceError({
+    cause,
+    decimals: 6,
+    error: ExecutionError.from(
+      lowBalance(spend, { balance }),
+    ) as ConstructorParameters<
+      typeof Actions.token.TokenInsufficientBalanceError
+    >[0]['error'],
+    hints: ['Fund the account or lower the amount.'],
+  })
+}
+
+/** Returns the revert data of a transfer of `spend` above `options.balance`, as the token returns it. */
+function lowBalance(spend: Retry.Spend, options: { balance: bigint }) {
+  return encodeErrorResult({
+    abi: Abis.tip20,
+    args: [options.balance, spend.amount, spend.token],
+    errorName: 'InsufficientBalance',
+  })
+}
+
+/**
  * Returns what the transfer of `options.transfer` lacked, if `error` is the revert of its receipt.
  * `limit` stands for a limit of the access key that signed the transfer and that no longer holds the
  * amount, such as after the transfer's own fee spent the rest. For a balance below the amount, it
@@ -6411,19 +6529,9 @@ async function reverted_shortage(
       (error: Error) => ExecutionError.from(error),
     )
     if (refusal?.errorName !== 'InsufficientBalance') return undefined
-    return new Actions.token.TokenInsufficientBalanceError({
+    return insufficient(transfer, {
+      balance: balance.amount,
       cause: error as BaseError,
-      decimals: 6,
-      error: ExecutionError.from(
-        encodeErrorResult({
-          abi: Abis.tip20,
-          args: [balance.amount, transfer.amount, transfer.token],
-          errorName: 'InsufficientBalance',
-        }),
-      ) as ConstructorParameters<
-        typeof Actions.token.TokenInsufficientBalanceError
-      >[0]['error'],
-      hints: ['Fund the account or lower the amount.'],
     })
   }
   return read.remaining < transfer.amount ? 'limit' : undefined

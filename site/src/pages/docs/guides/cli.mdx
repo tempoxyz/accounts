@@ -580,14 +580,15 @@ export const accounts = Accounts.create({
 
 With the <SourceLink name="viem" path="src/plugins/viem.ts">`viem`</SourceLink> plugin, a transfer above the limit of the access key, or above the balance, starts a new device grant. <SourceLink name="onCode" path="src/plugins/device.ts">`onCode`</SourceLink> shows its code. For a low balance, the code's `funding` holds the balance and token that the transfer needs. After the approval, the transfer sends again.
 
-A payment of <SourceLink name="pay" path="src/Accounts.ts">`accounts.pay`</SourceLink> above the limit retries in the same way, as does a payment of the whole limit, whose fee the limit lacks. A payment above the balance rejects with the node's error.
+A payment of <SourceLink name="pay" path="src/Accounts.ts">`accounts.pay`</SourceLink> above the limit retries in the same way, as does a payment of the whole limit, whose fee the limit lacks. A payment above the balance rejects with Viem's `TokenInsufficientBalanceError`, and shows no code, also if it is above the limit too.
 
 For a spent limit, the CLI first reads its session file again. If another run of the CLI signed in for an access key whose limit holds the amount, the transfer sends with it and starts no device grant.
 
-| Refusal     | The grant requests                                                                         |
-| ----------- | ------------------------------------------------------------------------------------------ |
-| Spent limit | A new access key with a higher limit of the token                                          |
-| Low balance | A new access key with the same limits, and a deposit on Tempo ID's page after the approval |
+| Refusal                     | The grant requests                                                                         |
+| --------------------------- | ------------------------------------------------------------------------------------------ |
+| Spent limit                 | A new access key with a higher limit of the token                                          |
+| Low balance                 | A new access key with the same limits, and a deposit on Tempo ID's page after the approval |
+| Both, for a single transfer | A new access key with a higher limit of the token, and the deposit, with one code          |
 
 After a deposit grant, the transfer waits up to 10 minutes for the deposit. If the user denies the code, or no deposit arrives, the transfer rejects with <SourceLink name="RetryClosedError" path="src/plugins/viem.ts">`Plugins.viem.RetryClosedError`</SourceLink>. If the session holds another user or Tempo Account after the approval, the transfer rejects with <SourceLink name="RetryAccountError" path="src/plugins/viem.ts">`Plugins.viem.RetryAccountError`</SourceLink>.
 

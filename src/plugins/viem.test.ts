@@ -3462,6 +3462,222 @@ describe('viem', () => {
     `)
   })
 
+  test('starts one device grant outside a page for a transfer above both the limit and the balance, which raises the limit and asks for the deposit, and none for one that no deposit retries', async () => {
+    const token = '0x20c0000000000000000000000000000000000001' as const
+    const requested: {
+      funding: string | null
+      limit: string | undefined
+    }[] = []
+    // The server refuses the code request, so each request shows the grant that the retry starts.
+    const tempoId = Http.createServer((request, response) => {
+      let body = ''
+      request.on('data', (chunk) => (body += chunk))
+      request.on('end', () => {
+        const params = new URLSearchParams(body)
+        const { limits } = JSON.parse(
+          Base64.toString(params.get('key_authorization')!),
+        ) as { limits: readonly { limit: string }[] }
+        requested.push({
+          funding: params.get('funding_hint'),
+          limit: limits[0]?.limit,
+        })
+        response.writeHead(400, { 'content-type': 'application/json' })
+        response.end(JSON.stringify({ error: 'invalid_request' }))
+      })
+    })
+    await new Promise<void>((resolve) =>
+      tempoId.listen(0, '127.0.0.1', resolve),
+    )
+    onTestFinished(
+      () => new Promise<void>((resolve) => tempoId.close(() => resolve())),
+    )
+    const url =
+      'http://127.0.0.1:' + (tempoId.address() as { port: number }).port
+
+    /** Sends 20 with a limit of 10, and returns the grants, the balance reads, and the error. */
+    async function run(
+      balance: bigint | undefined,
+      send: (accounts: ReturnType<typeof create>) => Promise<unknown> = (
+        accounts,
+      ) =>
+        accounts.token.transferSync({
+          amount: 20_000_000n,
+          feeToken: token,
+          to: '0x00000000000000000000000000000000000000b0',
+          token,
+        }),
+      retry?: { balance?: boolean | undefined },
+    ) {
+      requested.length = 0
+      const reads: string[] = []
+      const store = Store.memory()
+      await store.setItem(
+        'tempo-id:session:' + JSON.stringify([url, 'cli:acme-example', 1337]),
+        {
+          state: {
+            session: Session.from({
+              accessKey: createAccessKey({
+                chainId: 1337,
+                limits: [{ limit: 10_000_000n, token }],
+                owner: Secp256k1.randomPrivateKey(),
+              }),
+              accessToken: 'access-token',
+              expiresAt: Date.now() + 60 * 60 * 1000,
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          },
+          version: 0,
+        },
+      )
+      const accounts = create({ balance, reads, retry, store })
+      await accounts.session.get()
+      const error = await send(accounts).catch((error: unknown) => error)
+      return {
+        error: (error as Error).name,
+        grants: [...requested],
+        reads: reads.length,
+      }
+    }
+
+    /** Returns an instance whose node refuses each transaction for the limit, as it checks it first. */
+    function create(options: {
+      balance: bigint | undefined
+      reads: string[]
+      retry: { balance?: boolean | undefined } | undefined
+      store: Store.Store
+    }) {
+      const { balance, reads, retry, store } = options
+      return Accounts.create({
+        chain: 1337,
+        clientId: 'cli:acme-example',
+        plugins: [
+          device({ onCode: () => {} }),
+          viem({
+            ...(retry ? { retry } : {}),
+            feeToken: token,
+            transport: custom(
+              {
+                request(args: {
+                  method: string
+                  params?: readonly { data?: string }[]
+                }) {
+                  if (args.method === 'eth_chainId')
+                    return Promise.resolve('0x539')
+                  if (args.method === 'eth_call') {
+                    // The selector of `balanceOf(address)`.
+                    if (!args.params?.[0]?.data?.startsWith('0x70a08231'))
+                      return Promise.reject(new Error('Unexpected call.'))
+                    reads.push(args.method)
+                    if (balance === undefined)
+                      return Promise.reject(new Error('rpc unavailable'))
+                    return Promise.resolve(
+                      Hex.fromNumber(balance, { size: 32 }),
+                    )
+                  }
+                  return Promise.reject(
+                    Object.assign(
+                      new Error(
+                        'execution reverted: Account keychain error: SpendingLimitExceeded(SpendingLimitExceeded)',
+                      ),
+                      { code: 3, data: '0x8a9e71ea' },
+                    ),
+                  )
+                },
+              },
+              { retryCount: 0 },
+            ),
+          }),
+        ],
+        store,
+        url,
+      })
+    }
+
+    const results = {
+      batch: await run(5_000_000n, (accounts) =>
+        accounts.sendTransactionSync({
+          calls: [
+            // A call before the transfer can raise the balance, such as a swap.
+            { data: '0x12345678', to: token },
+            Actions.token.transfer.call({
+              amount: 20_000_000n,
+              to: '0x00000000000000000000000000000000000000b0',
+              token,
+            }),
+          ],
+        } as never),
+      ),
+      'failed read': await run(undefined),
+      'limit only': await run(100_000_000n),
+      pay: await run(5_000_000n, (accounts) =>
+        accounts.pay({
+          amount: '20',
+          to: '0x00000000000000000000000000000000000000b0',
+          token,
+        }),
+      ),
+      transfer: await run(5_000_000n),
+      'transfer without a deposit': await run(5_000_000n, undefined, {
+        balance: false,
+      }),
+    }
+
+    expect(results).toMatchInlineSnapshot(`
+      {
+        "batch": {
+          "error": "Accounts.RequestError",
+          "grants": [
+            {
+              "funding": null,
+              "limit": "0x989680",
+            },
+          ],
+          "reads": 0,
+        },
+        "failed read": {
+          "error": "Accounts.RequestError",
+          "grants": [
+            {
+              "funding": null,
+              "limit": "0x1c9c380",
+            },
+          ],
+          "reads": 1,
+        },
+        "limit only": {
+          "error": "Accounts.RequestError",
+          "grants": [
+            {
+              "funding": null,
+              "limit": "0x1c9c380",
+            },
+          ],
+          "reads": 1,
+        },
+        "pay": {
+          "error": "TokenInsufficientBalanceError",
+          "grants": [],
+          "reads": 1,
+        },
+        "transfer": {
+          "error": "Accounts.RequestError",
+          "grants": [
+            {
+              "funding": "20.1",
+              "limit": "0x1c9c380",
+            },
+          ],
+          "reads": 1,
+        },
+        "transfer without a deposit": {
+          "error": "TokenInsufficientBalanceError",
+          "grants": [],
+          "reads": 1,
+        },
+      }
+    `)
+  })
+
   test('pay preserves the transaction error when a transport failure resembles a concurrent abort', async () => {
     const native = new NativeAbortController()
     const text = new AbortController()
