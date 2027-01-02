@@ -182,6 +182,57 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
     `)
   })
 
+  test('behavior: sends one refresh for concurrent reads of Workers whose scopes differ', async () => {
+    const refreshes: (string | undefined)[] = []
+    const server = Http.createServer((request, response) => {
+      refreshes.push(request.url)
+      request.resume()
+      response.setHeader('content-type', 'application/json')
+      response.end(
+        JSON.stringify({
+          access_token: 'renewed',
+          expires_in: 600,
+          refresh_token: 'rotated',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as AddressInfo
+
+    const result = await run([
+      'const create = (scope) => Accounts.create({',
+      '  chain: 42431,',
+      "  clientId: 'app',",
+      "  clientSecret: 'secret',",
+      '  plugins: [backend({ sessions: Sessions.durableObject(namespace) })],',
+      '  scope,',
+      `  url: 'http://127.0.0.1:${port}',`,
+      '})',
+      "const [page, admin] = [create('offline_access'), create('offline_access api:write')]",
+      'const session = { accessToken: "access-token", expiresAt: Date.now(), refreshToken: "refresh-token", user: { email: "user@example.com", id: "user_1" } }',
+      'const { id } = await page.backend.save({ session })',
+      'const reads = await Promise.all([page, admin, page, admin].map((accounts) => accounts.backend.get({ id })))',
+      'return Response.json(reads.map((value) => value?.accessToken ?? null))',
+    ])
+
+    expect({ refreshes, result }).toMatchInlineSnapshot(`
+      {
+        "refreshes": [
+          "/oauth2/token",
+        ],
+        "result": [
+          "renewed",
+          "renewed",
+          "renewed",
+          "renewed",
+        ],
+      }
+    `)
+  })
+
   test('behavior: redeems the callback of a sealed start in the object, which holds no stored sign-in', async () => {
     const result = await run([
       'const sealing = Accounts.create({',
@@ -625,6 +676,64 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
         "openid email offline_access api:write",
         "openid email offline_access api:read",
       ]
+    `)
+  })
+
+  test("behavior: each sign-in under one session ID requests the scope of its own Worker's instance", async () => {
+    const result = await run([
+      'const create = (scope) => Accounts.create({',
+      '  chain: 42431,',
+      "  clientId: 'app',",
+      "  clientSecret: 'secret',",
+      '  plugins: [backend({ sessions: Sessions.durableObject(namespace) })],',
+      "  redirectUri: 'https://app.example.com/callback',",
+      '  scope,',
+      "  url: 'http://127.0.0.1:9',",
+      '})',
+      "const [page, admin] = [create('offline_access'), create('offline_access api:write')]",
+      "const id = 'session_1'",
+      "const scope = async (accounts) => new URL((await accounts.backend.start({ id, par: false })).url).searchParams.get('scope')",
+      // The sign-in of `page` reaches the object first, which then outlives it.
+      'return Response.json({ page: await scope(page), admin: await scope(admin) })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "admin": "openid email offline_access api:write",
+        "page": "openid email offline_access",
+      }
+    `)
+  })
+
+  test('behavior: redeems the callback of a sealed start in an object that a Worker of another scope reached first', async () => {
+    const result = await run([
+      'const create = (scope) => Accounts.create({',
+      '  chain: 42431,',
+      "  clientId: 'app',",
+      "  clientSecret: 'secret',",
+      "  plugins: [backend({ secret: 'a-secret-of-at-least-32-characters!', sessions: Sessions.durableObject(namespace) })],",
+      "  redirectUri: 'https://app.example.com/callback',",
+      '  scope,',
+      "  url: 'http://127.0.0.1:9',",
+      '})',
+      "const [page, admin] = [create('offline_access'), create('offline_access api:write')]",
+      "const id = 'session_1'",
+      'await page.backend.get({ id })',
+      'const { sealed, url } = await admin.backend.start({ accessKey: false, id, par: false })',
+      "const state = new URL(url).searchParams.get('state')",
+      // Nothing listens at the URL, so a redeemed code rejects without a response.
+      'const completed = await admin.backend',
+      '  .complete({ id, sealed, url: `https://app.example.com/callback?code=1&state=${state}` })',
+      '  .catch((e) => ({ code: e.code, name: e.name, status: e.status }))',
+      'return Response.json(completed)',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "code": "server_error",
+        "name": "Accounts.RequestError",
+        "status": 0,
+      }
     `)
   })
 
