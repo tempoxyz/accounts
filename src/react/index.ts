@@ -100,21 +100,9 @@ export function react(options: react.Options = {}) {
               // unreachable, which the machine retries after a delay. A refusal that repeats at
               // every attempt, such as `webauthn_required`, declines until the status changes.
               let failed = false
-              const reauthorize = defaulted
-                ? async () => {
-                    // A mount runs no passkey prompt, so a passkey-owned account restores without
-                    // an access key.
-                    const result = await instance
-                      .authorize({ passkey: 'skip' })
-                      .catch((error: unknown) => {
-                        failed = machines.transient(error)
-                        return undefined
-                      })
-                    if (!result) return undefined
-                    const { upgradeAvailable: _, ...session } = result
-                    return session
-                  }
-                : options.reauthorizeOnMount
+              // The default is the instance's own authorization, so a mount beside the app's own
+              // `session.get({ reauthorize: true })` shares its request and its status.
+              const reauthorize = defaulted ? true : options.reauthorizeOnMount
               // A check authorizes nothing, so it reads the store again, which holds a sign-in of
               // another tab since the decline.
               if (!args.input.reauthorize)
@@ -131,6 +119,12 @@ export function react(options: react.Options = {}) {
                     error.name === 'Accounts.SupersededError'
                   )
                     return undefined
+                  // A failure of the default authorization leaves the page signed out. Any other
+                  // error, such as a refused redirect callback, throws to the error boundary.
+                  if (defaulted && context.session.unauthorized?.(error)) {
+                    failed = machines.transient(error)
+                    return undefined
+                  }
                   throw error
                 })
               const declined =
@@ -169,7 +163,9 @@ export function react(options: react.Options = {}) {
          * then keeps the status `signedOut`. After one with `everywhere`, it authorizes nothing and
          * keeps `signedOut` until the logout's answer. After a reload during that logout, it
          * authorizes nothing until the next sign-in.
-         * Every component's first render shares one restore. A failed restore,
+         * Every component's first render shares one restore. With the default `reauthorizeOnMount`,
+         * it also shares the authorization of an `accounts.session.get({ reauthorize: true })` that
+         * runs, such as in a router's loader. A failed restore,
          * even one that rejects without a reason, throws to the nearest error boundary. The status shows
          * the saved session, or `signedOut` without one. On a server render, the
          * status is `pending`.

@@ -1606,7 +1606,8 @@ export type Accounts<
        * followed the last sign-in, since the Tempo ID session stays, or the logout of one with
        * `everywhere` runs. A `signedOut` status then stays `signedOut` through the call. An
        * authorization that runs already returns its session first, so the call sends no second one.
-       * Overlapping calls with `reauthorize: true` share one call, so they send one authorization, and each returns its session. A call with an
+       * Overlapping calls with `reauthorize: true` share one call, so they send one authorization, and each returns its session.
+       * The first render of `useSession` shares it too, with the default `reauthorizeOnMount`. A call with an
        * object or a function runs its own authorization. `true` uses the instance's `accessKey`.
        * An object passes the parameters of `authorize`, and a function runs as the authorization.
        * The instance's own authorization runs no passkey prompt: it passes `passkey: 'skip'` unless
@@ -2334,6 +2335,9 @@ export function create<
   // The errors of sign-out revocations without an answer, so `connection.disconnect` tells them
   // from a failed erasure of the stored session, which can reject with the same class.
   const unanswered = new WeakSet<object>()
+  // The errors of the instance's own authorizations in `session.get`, so a caller tells them from
+  // those of a `restore` hook or of the store.
+  const unauthorizedErrors = new WeakSet<object>()
 
   let core: Promise<typeof import('./internal/Core.js')> | undefined
   /** Loads `Core` on demand, so startup keeps authorize, refresh, and account flows out of the initial chunk. */
@@ -2739,6 +2743,10 @@ export function create<
       status: session.status,
       stored: session.stored,
       successor: session.successor,
+      unauthorized: (error) =>
+        typeof error === 'object' &&
+        error !== null &&
+        unauthorizedErrors.has(error),
       unmark: session.unmark,
       unread: session.unread,
     },
@@ -4595,7 +4603,12 @@ export function create<
             const fn =
               typeof reauthorize === 'function'
                 ? () => session.delegate(reauthorize)
-                : authorizeWith(false)
+                : () =>
+                    authorizeWith(false)().catch((error: unknown) => {
+                      if (typeof error === 'object' && error)
+                        unauthorizedErrors.add(error)
+                      throw error
+                    })
 
             // A sign-out without `everywhere`, or one with it until its logout ends, stops the
             // authorization, in this instance or in another tab. A signed-out instance then holds no
