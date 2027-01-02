@@ -2339,8 +2339,6 @@ export function create<
   // them from those that a `restore` hook or the store's first read rejected. The call identifies the
   // failure, since an authorization can reject without an error object.
   const unauthorizedCalls = new WeakSet<Promise<unknown>>()
-  // The call that runs the authorization of each call that shares it.
-  const sharedCalls = new WeakMap<Promise<unknown>, Promise<unknown>>()
 
   let core: Promise<typeof import('./internal/Core.js')> | undefined
   /** Loads `Core` on demand, so startup keeps authorize, refresh, and account flows out of the initial chunk. */
@@ -2746,8 +2744,7 @@ export function create<
       status: session.status,
       stored: session.stored,
       successor: session.successor,
-      unauthorized: (call) =>
-        unauthorizedCalls.has(sharedCalls.get(call) ?? call),
+      unauthorized: (call) => unauthorizedCalls.has(call),
       unmark: session.unmark,
       unread: session.unread,
     },
@@ -4678,22 +4675,28 @@ export function create<
         // A sign-in or a sign-out can complete while the shared call runs, so its result can be
         // stale. A joining call then reads the current session, without a second authorization.
         if (restoring) {
-          const joined = restoring.then(
+          const shared = restoring
+          const joined: typeof shared = shared.then(
             () => read(undefined),
             (error: unknown) => {
               if (error instanceof SupersededError) return read(undefined)
+              if (unauthorizedCalls.has(shared)) unauthorizedCalls.add(joined)
               throw error
             },
           )
-          sharedCalls.set(joined, sharedCalls.get(restoring) ?? restoring)
           return joined
         }
         const call = read(true)
-        restoring = call.finally(() => {
-          restoring = undefined
-        })
-        sharedCalls.set(restoring, call)
-        return restoring
+        const shared: typeof call = call
+          .catch((error: unknown) => {
+            if (unauthorizedCalls.has(call)) unauthorizedCalls.add(shared)
+            throw error
+          })
+          .finally(() => {
+            restoring = undefined
+          })
+        restoring = shared
+        return shared
       },
       refresh,
       status: {

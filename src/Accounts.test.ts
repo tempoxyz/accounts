@@ -12443,6 +12443,51 @@ describe('session.get', () => {
     `)
   })
 
+  test('reports no authorization failure for a call that joined an overtaken one, and that a restore hook rejected', async () => {
+    const hook = { rejects: false }
+    const accounts = Accounts.create({
+      // A sign-in that overtakes the authorization rejects it with the same error.
+      accessKey: () => {
+        hook.rejects = true
+        throw new Accounts.SupersededError()
+      },
+      chain: 42431,
+      clientId: 'f2d1c7a4-8b6e-4c1f-9a3d-5e7b2c4d6f80',
+      plugins: [
+        Plugin.from({
+          extend: (_, context) => ({
+            unauthorized: (call: Promise<unknown>) =>
+              context.session.unauthorized?.(call),
+          }),
+          hooks: {
+            restore: () =>
+              hook.rejects ? Promise.reject('refused') : Promise.resolve(),
+          },
+          id: 'restorer',
+        }),
+      ],
+      redirectUri: 'https://app.example/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const first = accounts.session.get({ reauthorize: true })
+    const joined = accounts.session.get({ reauthorize: true })
+    const results = await Promise.allSettled([first, joined])
+
+    expect(
+      results.map((result) =>
+        result.status === 'rejected' ? String(result.reason) : undefined,
+      ),
+    ).toMatchInlineSnapshot(`
+      [
+        "Accounts.SupersededError: Another sign-in or a sign-out completed while this sign-in was pending. Sign in again.",
+        "refused",
+      ]
+    `)
+    expect(accounts.unauthorized(joined)).toMatchInlineSnapshot(`false`)
+  })
+
   test('returns no session, and sends no request, with `reauthorize` for a third-party client ID', async () => {
     const requests: string[] = []
     const accounts = Accounts.create({
